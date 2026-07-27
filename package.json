@@ -1,0 +1,28 @@
+{
+  "name": "filepack",
+  "private": true,
+  "description": "Framework-agnostic file upload infrastructure",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/chddaniel/filepack.git"
+  },
+  "scripts": {
+    "build": "turbo run build",
+    "dev": "turbo run dev",
+    "lint": "turbo run lint",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "typecheck": "turbo run check-types",
+    "test": "turbo run test"
+  },
+  "devDependencies": {
+    "prettier": "^3.7.4",
+    "turbo": "^2.10.7",
+    "typescript": "5.9.2"
+  },
+  "packageManager": "pnpm@10.5.2",
+  "engines": {
+    "node": ">=18"
+  }
+}

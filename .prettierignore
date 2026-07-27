@@ -1,0 +1,6 @@
+.claude/
+.next/
+node_modules/
+pnpm-lock.yaml
+apps/**/app/**/*.css
+*.woff
