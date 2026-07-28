@@ -1,8 +1,8 @@
-# Filepack M1 API reference
+# Filepack API reference
 
-> Status: implemented in M1 against approvals through D-025. M4 adds the Web
-> handler surface; M5 adds the browser client without changing these direct
-> lifecycle contracts.
+> Status: core contracts and record adapters are implemented through D-026.
+> M4 adds the Web handler surface; M5 adds the browser client without changing
+> these direct lifecycle contracts.
 
 ## Shared types
 
@@ -409,6 +409,36 @@ termination own atomic race resolution. Termination, expiry, and deletion
 atomically enqueue cleanup. `completeObjectCleanup` returns `false` for a
 missing, expired, or replaced lease. Maintenance traversal is never exposed by
 handler or client APIs.
+
+## Record adapters
+
+```ts
+import { memoryAdapter } from "@filepack/adapter-memory";
+
+const memoryRecords = memoryAdapter();
+```
+
+The memory adapter is isolated per factory call and is only for development and
+tests.
+
+```ts
+import { drizzle } from "drizzle-orm/postgres-js";
+import {
+  drizzleAdapter,
+  filepackRecordsSchema,
+  migrationSql,
+} from "@filepack/adapter-drizzle";
+
+const db = drizzle(postgresClient, { schema: filepackRecordsSchema });
+// Apply migrationSql through the host migration system before startup.
+const records = drizzleAdapter(db);
+```
+
+`@filepack/adapter-drizzle` exports `DrizzlePgDatabase`, `filepackFiles`,
+`filepackUploadAttempts`, `filepackObjectCleanup`, `filepackRecordsSchema`,
+`migrationStatements`, and `migrationSql`. The factory requires a
+transaction-capable Drizzle PostgreSQL database configured with the exported
+schema. It never applies migrations. See [`RECORD_STORES.md`](./RECORD_STORES.md).
 
 ## Direct core API
 

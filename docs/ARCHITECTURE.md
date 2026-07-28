@@ -1,7 +1,8 @@
 # Filepack
 
-> Status: approved v0 target architecture. M1 currently implements the direct
-> core lifecycle and adapter contracts; later sections label pending surfaces.
+> Status: approved v0 target architecture. M1 implements the direct core
+> lifecycle and adapter contracts. M2 implements memory and Drizzle/PostgreSQL
+> record stores; later sections label pending surfaces.
 
 ## Vision
 
@@ -142,6 +143,12 @@ listing is ready-only, owner-scoped, and keyset-paginated; deletion first
 revokes record access, then durable cleanup retries physical deletion
 separately.
 
+M2 provides `@filepack/adapter-memory` for development/tests and
+`@filepack/adapter-drizzle` for production PostgreSQL persistence. The Drizzle
+adapter owns fixed prefixed tables but never creates or migrates them at
+runtime. Hosts apply its exported reference migration before constructing the
+store.
+
 ### UploadAttempt
 
 Represents temporary upload authority: generated object key, signed target or
@@ -202,8 +209,8 @@ attachment.
 @filepack/client
 @filepack/storage-s3
 @filepack/storage-local
-@filepack/records-memory
-@filepack/records-drizzle
+@filepack/adapter-memory
+@filepack/adapter-drizzle
 @filepack/chatpack
 ```
 

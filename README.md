@@ -9,7 +9,8 @@ Project documents:
 - [Summary](./docs/SUMMARY.md)
 - [MVP](./docs/MVP.md)
 - [Architecture](./docs/ARCHITECTURE.md)
-- [M1 API reference](./docs/API_REFERENCE.md)
+- [API reference](./docs/API_REFERENCE.md)
+- [Record stores and schema](./docs/RECORD_STORES.md)
 - [Errors and recovery](./docs/ERRORS.md)
 - [Contributing](./CONTRIBUTING.md)
 
@@ -20,6 +21,8 @@ Official Turborepo scaffold with pnpm workspaces:
 - `apps/docs` — documentation site
 - `apps/web` — playground application
 - `packages/core` — framework-neutral lifecycle and adapter contracts
+- `packages/adapter-memory` — development and test record persistence
+- `packages/adapter-drizzle` — transactional PostgreSQL record persistence
 - `packages/eslint-config` — shared ESLint configuration
 - `packages/typescript-config` — shared TypeScript configuration
 - `packages/ui` — optional UI workspace; upload core stays headless
@@ -49,8 +52,8 @@ pnpm --filter filepack-docs dev
 @filepack/client
 @filepack/storage-s3
 @filepack/storage-local
-@filepack/records-memory
-@filepack/records-drizzle
+@filepack/adapter-memory       # implemented in M2
+@filepack/adapter-drizzle      # implemented in M2
 @filepack/chatpack
 ```
 

@@ -15,8 +15,8 @@ filepack/
     ├── client/              # Headless browser client
     ├── storage-s3/          # AWS S3 and S3-compatible storage
     ├── storage-local/       # Development storage
-    ├── records-memory/      # Development and test records
-    ├── records-drizzle/     # Production Postgres records
+    ├── adapter-memory/      # Development and test records
+    ├── adapter-drizzle/     # Production Postgres records
     └── chatpack/            # Optional Chatpack bridge
 ```
 
@@ -60,6 +60,36 @@ Adapter packages import runner-neutral cases from `@filepack/core/testing` and
 register each case with their test runner. Direct storage fixtures supply PUT
 and GET callbacks and reject non-success HTTP responses; handler fixtures
 redeem capabilities through the adapter.
+
+## Writing an adapter
+
+Implement the smallest core contract your package owns: `FileRecordStore` for
+record persistence or `ObjectStorage` for object bytes. Keep provider code out
+of core and expose a named factory such as `yourAdapter(options)` that returns
+the core interface. `packages/adapter-memory/src/index.ts` is the reference
+record implementation.
+
+Every record adapter must run the shared contract cases:
+
+```ts
+import { fileRecordStoreContract } from "@filepack/core/testing";
+import { yourAdapter } from "@your-scope/filepack-adapter";
+
+for (const contractCase of fileRecordStoreContract({
+  createStore: () => yourAdapter(),
+})) {
+  test(contractCase.name, contractCase.run);
+}
+```
+
+The factory may accept a database client or configuration, but the value it
+returns must satisfy `FileRecordStore`. Add provider-native integration tests
+for behavior the shared cases cannot simulate, especially transaction races.
+
+The Drizzle adapter runs its shared contract suite against PGlite. Set
+`FILEPACK_POSTGRES_URL` to a dedicated PostgreSQL database to also run its
+independent-connection concurrency tests. The test truncates only the three
+fixed `filepack_*` adapter tables.
 
 ## Design rules
 

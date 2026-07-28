@@ -35,7 +35,14 @@ export interface ReadyFilePage {
   readonly nextCursor?: string;
 }
 
-/** Semantic atomic persistence boundary for file records and upload attempts. */
+/**
+ * Semantic atomic persistence boundary for file records and upload attempts.
+ *
+ * Adapter authors can implement this interface directly. Export a named
+ * factory returning `FileRecordStore`, use `@filepack/adapter-memory` as the
+ * reference implementation, and verify behavior with
+ * `fileRecordStoreContract` from `@filepack/core/testing`.
+ */
 export interface FileRecordStore {
   /** Atomically creates one linked pending record and active attempt. */
   createPending(input: {

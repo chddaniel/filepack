@@ -1,0 +1,16 @@
+# @filepack/adapter-memory
+
+Development and test implementation of Filepack's atomic `FileRecordStore`.
+
+```ts
+import { memoryAdapter } from "@filepack/adapter-memory";
+
+const records = memoryAdapter();
+```
+
+Data and cleanup work are process-local and disappear on restart. Use
+`@filepack/adapter-drizzle` for production persistence.
+
+This is also the reference implementation for adapter authors. Implement the
+small `FileRecordStore` interface from `@filepack/core`, then run the shared
+`fileRecordStoreContract` cases from `@filepack/core/testing`.

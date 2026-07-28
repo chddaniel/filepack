@@ -1,7 +1,7 @@
 # Filepack security
 
-> Status: M1 core validation, lifecycle, cleanup orchestration, and contracts
-> are implemented through D-025. Handler and concrete adapters remain pending.
+> Status: M1 core validation and M2 record adapters are implemented through
+> D-026. Handler and storage adapters remain pending.
 
 ## Trust boundary
 

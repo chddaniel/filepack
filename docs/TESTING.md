@@ -1,7 +1,8 @@
 # Filepack testing strategy
 
-> Status: approved in D-015. M1 runner-neutral adapter suites are implemented
-> through D-025; later integration layers remain milestone work.
+> Status: approved in D-015. M1 runner-neutral suites and M2 record-adapter
+> coverage are implemented through D-026; later integration layers remain
+> milestone work.
 
 Every critical invariant needs fresh evidence:
 
@@ -26,3 +27,8 @@ Every critical invariant needs fresh evidence:
 
 Default CI stays fast and self-contained. Real S3-compatible tests run in an
 isolated integration job and are never represented as mocked unit evidence.
+
+M2 runs every record-store contract against memory and PGlite. A separate
+PostgreSQL CI job uses independent driver connections to prove row-lock and
+`SKIP LOCKED` behavior for lifecycle and cleanup workers. Local runs enable it
+with `FILEPACK_POSTGRES_URL`.

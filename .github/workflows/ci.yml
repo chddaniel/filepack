@@ -44,3 +44,41 @@ jobs:
 
       - name: Test
         run: pnpm test
+
+  postgres-records:
+    name: PostgreSQL record concurrency
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: filepack_test
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_USER: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d filepack_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      FILEPACK_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/filepack_test
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build record dependencies
+        run: pnpm --filter @filepack/adapter-drizzle... build
+
+      - name: Test native PostgreSQL concurrency
+        run: pnpm --filter @filepack/adapter-drizzle test

@@ -1,7 +1,8 @@
 # Filepack — v0 MVP
 
-> Status: approved v0 target. The direct core lifecycle is implemented through
-> D-025; handler, client, and adapters remain later milestones.
+> Status: approved v0 target. The direct core lifecycle and record adapters are
+> implemented through D-026; handler, client, and storage adapters remain later
+> milestones.
 
 ## Goal
 

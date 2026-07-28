@@ -1,7 +1,7 @@
 # Filepack adapter contracts
 
-> Status: approved through D-025. Exact TypeScript shapes live in
-> `API_REFERENCE.md`.
+> Status: record adapters implemented through D-026. Storage adapters remain
+> pending. Exact TypeScript shapes live in `API_REFERENCE.md`.
 
 ## ObjectStorage
 
@@ -83,6 +83,9 @@ capability is the transfer authority. Unknown and terminal attempts return the
 same `null` result; the later storage write still validates capability binding
 and expiry.
 
-Memory storage is development/test-only. Production persistence remains
-host-owned; selecting its first published adapter is a later implementation
-decision.
+`@filepack/adapter-memory` is development/test-only and is the reference
+implementation for record-adapter authors. `@filepack/adapter-drizzle` is the
+first production adapter. It uses fixed
+PostgreSQL tables, requires a transaction-capable Drizzle PostgreSQL driver,
+and never auto-migrates. Hosts retain migration and database ownership. See
+[`RECORD_STORES.md`](./RECORD_STORES.md).

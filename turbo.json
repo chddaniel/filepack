@@ -15,6 +15,7 @@
     },
     "test": {
       "dependsOn": ["^build"],
+      "env": ["FILEPACK_POSTGRES_URL"],
       "outputs": []
     },
     "dev": {
