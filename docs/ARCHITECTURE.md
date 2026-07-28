@@ -1,5 +1,8 @@
 # Filepack
 
+> Status: approved v0 target architecture. M1 currently implements the direct
+> core lifecycle and adapter contracts; later sections label pending surfaces.
+
 ## Vision
 
 Filepack is open-source file upload infrastructure for applications.
@@ -9,6 +12,18 @@ storage, then upload from any frontend.
 
 Filepack is not a storage company or media platform. It is the layer between an
 application and the storage provider it already uses.
+
+## Approved v0 product boundary
+
+D-001 approves a minimal secure file lifecycle: single-request uploads,
+stable private file records, metadata retrieval, owner-scoped paginated
+listing, authorized download targets, idempotent deletion, expiring upload
+attempts, and an optional Chatpack bridge.
+
+Public files, replacement, ownership transfer, folders, search, media UI,
+scanning, transformations, remote imports, multipart, and resumability are
+outside v0. Their later inclusion needs a new decision; they are not implicit
+roadmap commitments.
 
 ## Principles
 
@@ -44,47 +59,129 @@ the client to storage.
 Owns route definitions, validation, file lifecycle, errors, and shared types.
 It does not know about React, Next.js, S3, R2, or Chatpack.
 
-### Server
+M1 implements the trusted direct API. Core also owns the Web-standard
+`Request -> Response` handler when M4 adds it. `handler()` will default to
+`/api/filepack` and accept `basePath`, with generic `fetch` plus verb aliases
+for framework route files. Future framework packages may only wrap this
+handler; no `@filepack/server` package exists in v0.
 
-Exposes a Web-standard `Request -> Response` handler. Framework packages only
-adapt that handler.
+The Filepack instance also accepts `basePath` so trusted direct operations can
+serialize same-origin handler targets. A handler-local override affects only
+operations invoked through that handler; both contexts default to
+`/api/filepack`.
+
+Routes are plain objects. A route may provide a Standard Schema v1-compatible
+input schema; the trusted server validates it before authorization and persists
+its bounded JSON-compatible parsed result as route metadata. M1 canonicalizes
+validated MIME types to lowercase and limits metadata to depth 64, 10,000
+nodes, and 1 MiB encoded JSON. Clients consume exported router types only,
+never a server instance at runtime.
+
+### Server — M4 target
+
+M4 exposes a Web-standard `Request -> Response` handler. Framework packages
+only adapt that handler.
+
+The host supplies `auth(request)`, which returns a `FilepackActor` or `null`.
+Filepack derives each record owner from `actor.id`; no request body may select
+an owner. Routes may reject upload creation with `authorizeUpload`. Metadata,
+download, and deletion are owner-only unless the host's global
+`authorizeFile` hook explicitly permits the requested action.
 
 ### Client
 
 Uploads `File` or `Blob` values and reports progress, completion, cancellation,
-and errors. Control requests use `fetch`; upload transport may use XHR for
-portable progress events. UI packages are optional.
+and errors. Control requests use `fetch`; upload transport uses XHR for
+portable progress events. Production targets are create-only signed PUTs;
+local development targets are temporary handler PUTs with the same public
+target shape. It is a separate browser-only headless package. It owns typed
+uploads through type-only router inference, progress, `AbortSignal`
+cancellation, safe retry, bounded multi-file concurrency, and per-file
+results. UI packages are optional and future work.
 
 ### ObjectStorage
 
-Stores bytes and creates short-lived upload or download targets. The first
-production adapter supports S3-compatible storage, including AWS S3 and
-Cloudflare R2.
+Stores bytes and creates short-lived upload or download targets. It is a
+purpose-level, Web-standard contract: `prepareUpload`, `writeObject`,
+`inspectObject`, `prepareDownload`, capability-scoped `openDownload`, and
+idempotent `deleteObject`. The first production adapter supports S3-compatible
+storage, including AWS S3 and Cloudflare R2. Upload targets must bind a unique
+attempt key, required content-type, and create-only condition; a completed
+target cannot overwrite its object during its remaining validity.
+
+`prepareUpload` returns an internal direct or handler-proxy target. The handler
+serializes both modes into one browser HTTP target shape. `writeObject` accepts
+a Web `ReadableStream` and is used for local handler-proxied bytes; it never
+requires Node streams. `prepareDownload` returns a direct target or a temporary
+handler capability. `openDownload` redeems only that handler capability into a
+Web stream; it is not arbitrary object access. Object listing belongs to
+`FileRecordStore`, not storage.
+
+### Download delivery
+
+Filepack v0 produces temporary private download targets with attachment
+disposition. It never exposes public or inline delivery targets because it does
+not inspect or scan file contents. Applications may display file metadata and
+download actions; inline media delivery is future work.
 
 ### FileRecordStore
 
-Stores ownership, status, object key, name, type, size, and timestamps. File
-records never store an expiring signed URL as their identity.
+Stores `ownerId`, status, object key, name, type, size, and timestamps. File
+records never store an expiring signed URL as their identity. A pending record
+has no adopted object key; the completed upload attempt supplies it atomically
+when the record becomes ready.
+
+It exposes semantic operations, not generic CRUD: create a pending
+record/attempt, retrieve an owner-scoped attempt for completion verification,
+retrieve an active attempt for capability-gated local transfer, complete or
+terminate an attempt, retrieve/list ready records, mark a ready record deleted,
+claim expired attempts, lease pending object cleanup, and scan ready records
+through a maintenance-only reconciliation cursor. State transitions and cleanup
+enqueueing are atomic. Core generates cryptographically random opaque IDs. User
+listing is ready-only, owner-scoped, and keyset-paginated; deletion first
+revokes record access, then durable cleanup retries physical deletion
+separately.
+
+### UploadAttempt
+
+Represents temporary upload authority: generated object key, signed target or
+other transport target, expected object conditions, expiration, and terminal
+outcome. It is not a file and is never exposed through file-management APIs.
 
 ## File lifecycle
 
 ```text
-pending -> ready
-pending -> failed
-pending -> aborted
-ready   -> deleted
+FileRecord
+pending -> ready -> deleted
+pending -> failed | aborted | expired
+
+UploadAttempt
+active -> completed | failed | aborted | expired
 ```
 
-Completion must be safe to retry. A file becomes `ready` only after Filepack
-verifies the uploaded object.
+Creating an upload plan creates one pending record and one active attempt.
+Completion atomically marks the attempt completed and the record ready only
+after object verification. Failed verification, client cancellation, or expiry
+terminate both respective states. A terminal upload requires a new plan and
+new record; retries reuse the active attempt while its target remains valid.
+
+`uploading` is client presentation state, never a persisted server state:
+direct storage transfer cannot reliably report browser progress to Filepack.
+Only ready records are attachable, listable, downloadable, or deletable as
+files. Terminal records retain outcome details briefly for cleanup/audit, then
+are purged under the later cleanup policy.
 
 ## Chatpack integration
 
+`@filepack/chatpack` is an optional helper; Filepack core never imports
+Chatpack. It creates versioned attachment metadata from ready file records and
+requires both host conversation authorization and Filepack file authorization
+when resolving an attachment. Message deletion never deletes files; deleted or
+unavailable records resolve to explicit unavailable attachment state.
+
 Filepack core never imports Chatpack.
 
-`@filepack/chatpack` converts ready file records into versioned Chatpack message
-metadata. Messages store stable Filepack IDs, not signed URLs or storage
-credentials.
+Messages store stable Filepack IDs, not signed URLs or storage credentials.
 
 ```ts
 {
@@ -98,19 +195,28 @@ credentials.
 Clients request an authorized download URL from Filepack when rendering an
 attachment.
 
-## Package layout
+## v0 package layout
 
 ```text
 @filepack/core
-@filepack/server
 @filepack/client
 @filepack/storage-s3
 @filepack/storage-local
 @filepack/records-memory
+@filepack/records-drizzle
 @filepack/chatpack
 ```
 
-Framework and UI packages may be added later without changing core behavior.
+No `@filepack/server`, UI, framework, transport, or scanner package exists in
+v0. Framework and UI packages may be added later without changing core behavior.
+
+## Build and release baseline
+
+Published packages target Node 20 or newer and are ESM-first with explicit
+export maps and type declarations. CJS is deferred until adopter evidence
+requires it. Packages declare `sideEffects: false` only when true. Changesets
+owns independent package versions and changelogs; pnpm and Turborepo remain the
+workspace/build tools.
 
 ## Rules
 

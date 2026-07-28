@@ -16,15 +16,18 @@ connects those pieces through one small API.
 The first release supports:
 
 - Images, videos, PDFs, and other route-approved files
-- Direct uploads to local storage, AWS S3, or Cloudflare R2
+- Direct production uploads to AWS S3 or Cloudflare R2, plus local development
+  storage
 - File type, size, count, and permission rules
 - Progress, cancellation, retry, and clear errors
-- Stable file records and protected downloads
+- Stable file records, owner-scoped file lists, protected downloads, and safe
+  deletion
 - A headless client that works without a frontend framework
 - A simple Chatpack attachment bridge
 
-Large multipart uploads, resumability, media processing, and prebuilt UI come
-later.
+Public delivery, replacement, ownership transfer, folders, search, scans,
+transformations, multipart uploads, resumability, and prebuilt UI are outside
+the first release. They need separate product decisions later.
 
 ## Why it is different
 

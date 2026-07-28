@@ -1,0 +1,103 @@
+# Filepack API design
+
+> Status: M1 public TypeScript contract implemented through D-025. Exact
+> declarations live in `API_REFERENCE.md`.
+
+## Router declaration
+
+An application exports a plain object of named routes. `route()` is a small
+helper for TypeScript inference, not a builder or registry. Route names become
+the client route union through a type-only alias such as
+`type AppFilepackRouter = typeof routes`.
+
+`route()` adds only a type-level phantom schema marker. `FilepackRouter`
+constrains that marker rather than the authorization callback, avoiding strict
+function-parameter variance from widening route-specific parsed input to
+`unknown`. No runtime registry or builder state is added.
+
+## Route input
+
+`route({ input })` accepts a Standard Schema v1-compatible schema. Filepack
+does not bundle a validator or privilege a vendor. Validation happens only on
+the trusted server before route authorization and upload planning.
+
+The parsed output is route metadata. It must be JSON-compatible because it is
+stored and later returned as record data. Filepack must reject non-JSON output
+instead of relying on `JSON.stringify` lossy behavior. There is no separate,
+unvalidated client metadata field. M1 enforces depth 64, 10,000 aggregate
+nodes, and 1 MiB of UTF-8 encoded JSON.
+
+Validated descriptor MIME types are copied to ASCII lowercase before upload
+authorization, persistence, signing, and completion comparison. Route patterns
+remain case-insensitive.
+
+## Type boundary
+
+The browser client is created with the exported router type, not an imported
+server value. This preserves route-name and input inference without putting
+server configuration, storage credentials, or framework code in browser
+bundles.
+
+## Auth and authorization
+
+`auth(request)` resolves the host actor once for every handler request. It
+returns `FilepackActor | null`, where `FilepackActor` has a non-empty `id` and
+may carry host-defined fields for authorization hooks.
+
+`route({ authorizeUpload })` runs after route-input validation and before any
+record, object key, or upload target is created. Its default allows an
+authenticated actor. Filepack derives `ownerId` from that actor only.
+
+`authorizeFile({ actor, file, action })` is an optional instance-level hook for
+`"readMetadata"`, `"download"`, and `"delete"`. Its default permits only the
+owner. Complete and abort require the attempt owner; listing is physically
+owner-scoped and has no broadening hook in v0.
+
+## Approved M1 names
+
+- Factory: `createFilepack`
+- Direct API: `createUploadPlans`, `completeUpload`, `abortUpload`, `getFile`,
+  `listFiles`, `prepareFileDownload`, `deleteFile`, `reapExpiredUploads`,
+  `runObjectCleanup`, and `reconcileReadyFiles`
+- Record and storage operations: exact declarations in `API_REFERENCE.md`
+- Errors: exact codes and class declaration in `ERRORS.md`
+
+File-management HTTP paths, handler serialization, browser-client factory and
+operation names, and hooks beyond approved authorization remain deferred to
+their ordered milestones.
+
+## Handler boundary
+
+M1 exposes trusted direct API calls. M4 adds `handler()` to the same core
+package as a Web-standard `Request -> Response` handler. Its default base path
+will be `/api/filepack`; `basePath` overrides it. Generic `fetch` and HTTP verb
+aliases will let framework route files share one implementation.
+
+`createFilepack({ basePath })` sets the instance path used by direct operations
+when serializing same-origin handler targets. A handler-local `basePath`
+override applies only to calls made through that handler. Both default to
+`/api/filepack` and normalize to one leading slash with no trailing slash.
+
+Upload planning, completion, and abort use the paths approved in
+`UPLOAD_PROTOCOL.md`. Other file-management paths and exact request/response
+serialization remain pending.
+
+Handler-mode byte targets are fixed before M4 because trusted direct operations
+must serialize them: upload uses
+`PUT {basePath}/uploads/{attemptId}/content` with
+`x-filepack-upload-capability`; download uses
+`GET {basePath}/downloads/{capability}`.
+
+Completion first performs an owner-scoped semantic attempt lookup. An active
+attempt supplies the generated object key and expected facts needed for storage
+inspection. A completed attempt supplies the same ready record for idempotent
+retry; terminal attempts remain terminal. The store still exposes no generic
+attempt CRUD.
+
+## Browser client boundary
+
+The separate headless browser client uses a type-only exported router alias. It
+uses `fetch` for plan/complete/abort and XHR for target PUT progress. It accepts
+`AbortSignal`, reports per-file progress/results, bounds concurrent transfers,
+and retries completion safely. It never imports storage credentials, Node APIs,
+or UI/framework packages.

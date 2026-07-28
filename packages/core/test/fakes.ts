@@ -1,0 +1,607 @@
+import type {
+  ActiveUploadAttempt,
+  AttemptForCompletion,
+  DeletedFileRecord,
+  DownloadBody,
+  FileId,
+  FileRecord,
+  FileRecordStore,
+  IsoTimestamp,
+  ObjectCleanupClaim,
+  ObjectKey,
+  ObjectStorage,
+  PendingFileRecord,
+  PreparedDownload,
+  PreparedUpload,
+  ReadyFilePage,
+  ReadyFileRecord,
+  TerminalAttemptStatus,
+  UploadAttemptId,
+} from "../src/index.js";
+import type {
+  DirectPreparedDownload,
+  DirectPreparedUpload,
+} from "../src/testing/index.js";
+
+interface StoredObject {
+  readonly bytes: Uint8Array;
+  readonly contentType: string;
+}
+
+interface UploadCapability {
+  readonly objectKey: ObjectKey;
+  readonly expectedContentType: string;
+  readonly expiresAt: IsoTimestamp;
+}
+
+interface DownloadCapability {
+  readonly objectKey: ObjectKey;
+  readonly expiresAt: IsoTimestamp;
+}
+
+/** Deterministic private ObjectStorage implementation used by M1 contract tests. */
+export class FakeObjectStorage implements ObjectStorage {
+  readonly objects = new Map<ObjectKey, StoredObject>();
+  readonly deletedObjectKeys: ObjectKey[] = [];
+  readonly preparedDownloads: Array<{
+    readonly objectKey: ObjectKey;
+    readonly contentDisposition: string;
+  }> = [];
+
+  uploadKind: "direct" | "handler" = "handler";
+  downloadKind: "direct" | "handler" = "handler";
+  failPrepareUpload = false;
+  failDelete = false;
+
+  private readonly uploads = new Map<string, UploadCapability>();
+  private readonly downloads = new Map<string, DownloadCapability>();
+  private capabilitySequence = 0;
+
+  async prepareUpload(input: {
+    readonly objectKey: ObjectKey;
+    readonly contentType: string;
+    readonly expiresAt: IsoTimestamp;
+  }): Promise<PreparedUpload> {
+    if (this.failPrepareUpload) {
+      throw new Error("prepare upload failed");
+    }
+    if (this.uploadKind === "direct") {
+      return {
+        kind: "direct",
+        url: `https://storage.test/upload/${input.objectKey}`,
+        method: "PUT",
+        headers: {
+          "content-type": input.contentType,
+          "if-none-match": "*",
+        },
+        expiresAt: input.expiresAt,
+      };
+    }
+
+    const capability = this.nextCapability("upload");
+    this.uploads.set(capability, {
+      objectKey: input.objectKey,
+      expectedContentType: input.contentType,
+      expiresAt: input.expiresAt,
+    });
+    return { kind: "handler", capability, expiresAt: input.expiresAt };
+  }
+
+  async writeObject(input: {
+    readonly capability: string;
+    readonly contentType: string;
+    readonly body: ReadableStream<Uint8Array>;
+  }): Promise<void> {
+    const grant = this.uploads.get(input.capability);
+    if (
+      grant === undefined ||
+      Date.parse(grant.expiresAt) <= Date.now() ||
+      grant.expectedContentType !== input.contentType
+    ) {
+      throw new Error("invalid upload capability");
+    }
+    if (this.objects.has(grant.objectKey)) {
+      throw new Error("object already exists");
+    }
+    this.objects.set(grant.objectKey, {
+      bytes: await readStream(input.body),
+      contentType: input.contentType,
+    });
+  }
+
+  async inspectObject(input: {
+    readonly objectKey: ObjectKey;
+  }): Promise<{ readonly size: number; readonly contentType: string } | null> {
+    const object = this.objects.get(input.objectKey);
+    return object === undefined
+      ? null
+      : { size: object.bytes.byteLength, contentType: object.contentType };
+  }
+
+  async prepareDownload(input: {
+    readonly objectKey: ObjectKey;
+    readonly contentDisposition: string;
+    readonly expiresAt: IsoTimestamp;
+  }): Promise<PreparedDownload> {
+    this.preparedDownloads.push({
+      objectKey: input.objectKey,
+      contentDisposition: input.contentDisposition,
+    });
+    if (this.downloadKind === "direct") {
+      return {
+        kind: "direct",
+        url: `https://storage.test/download/${input.objectKey}`,
+        method: "GET",
+        expiresAt: input.expiresAt,
+      };
+    }
+
+    const capability = this.nextCapability("download");
+    this.downloads.set(capability, {
+      objectKey: input.objectKey,
+      expiresAt: input.expiresAt,
+    });
+    return { kind: "handler", capability, expiresAt: input.expiresAt };
+  }
+
+  async openDownload(input: {
+    readonly capability: string;
+  }): Promise<DownloadBody | null> {
+    const grant = this.downloads.get(input.capability);
+    if (grant === undefined || Date.parse(grant.expiresAt) <= Date.now()) {
+      return null;
+    }
+    const object = this.objects.get(grant.objectKey);
+    if (object === undefined) {
+      return null;
+    }
+    return {
+      body: streamBytes(object.bytes),
+      size: object.bytes.byteLength,
+      contentType: object.contentType,
+    };
+  }
+
+  async deleteObject(input: { readonly objectKey: ObjectKey }): Promise<void> {
+    if (this.failDelete) {
+      throw new Error("delete failed");
+    }
+    this.deletedObjectKeys.push(input.objectKey);
+    this.objects.delete(input.objectKey);
+  }
+
+  seedObject(
+    objectKey: ObjectKey,
+    bytes: Uint8Array,
+    contentType: string,
+  ): void {
+    this.objects.set(objectKey, { bytes, contentType });
+  }
+
+  /** Executes a fake direct PUT while enforcing its signed conditions. */
+  async executeDirectUpload(
+    target: DirectPreparedUpload,
+    contentType: string,
+    body: ReadableStream<Uint8Array>,
+  ): Promise<void> {
+    const objectKey = directObjectKey(target.url, "/upload/");
+    const headers = Object.fromEntries(
+      Object.entries(target.headers).map(([name, value]) => [
+        name.toLowerCase(),
+        value,
+      ]),
+    );
+    if (
+      Date.parse(target.expiresAt) <= Date.now() ||
+      headers["content-type"] !== contentType ||
+      headers["if-none-match"] !== "*" ||
+      this.objects.has(objectKey)
+    ) {
+      throw new Error("direct upload rejected");
+    }
+    this.objects.set(objectKey, {
+      bytes: await readStream(body),
+      contentType,
+    });
+  }
+
+  /** Executes a fake direct GET against the prepared object binding. */
+  async executeDirectDownload(
+    target: DirectPreparedDownload,
+  ): Promise<DownloadBody | null> {
+    if (Date.parse(target.expiresAt) <= Date.now()) {
+      return null;
+    }
+    const objectKey = directObjectKey(target.url, "/download/");
+    const object = this.objects.get(objectKey);
+    return object === undefined
+      ? null
+      : {
+          body: streamBytes(object.bytes),
+          size: object.bytes.byteLength,
+          contentType: object.contentType,
+        };
+  }
+
+  private nextCapability(prefix: string): string {
+    this.capabilitySequence += 1;
+    return `${prefix}-${this.capabilitySequence}`;
+  }
+}
+
+interface StoredAttempt {
+  readonly attempt: ActiveUploadAttempt;
+  status: "active" | TerminalAttemptStatus | "completed";
+}
+
+interface CleanupJob {
+  readonly objectKey: ObjectKey;
+  readonly reason: ObjectCleanupClaim["reason"];
+  claimId?: string;
+  leaseExpiresAt?: IsoTimestamp;
+}
+
+/** Deterministic private FileRecordStore implementation used by M1 contract tests. */
+export class FakeFileRecordStore implements FileRecordStore {
+  readonly records = new Map<FileId, FileRecord>();
+  readonly attempts = new Map<UploadAttemptId, StoredAttempt>();
+  readonly cleanupJobs: CleanupJob[] = [];
+  private claimSequence = 0;
+
+  async createPending(input: {
+    readonly file: PendingFileRecord;
+    readonly attempt: ActiveUploadAttempt;
+  }): Promise<void> {
+    if (
+      this.records.has(input.file.id) ||
+      this.attempts.has(input.attempt.id) ||
+      input.file.id !== input.attempt.fileId ||
+      input.file.ownerId !== input.attempt.ownerId
+    ) {
+      throw new Error("invalid or duplicate pending pair");
+    }
+    this.records.set(input.file.id, input.file);
+    this.attempts.set(input.attempt.id, {
+      attempt: input.attempt,
+      status: "active",
+    });
+  }
+
+  async getAttemptForCompletion(input: {
+    readonly attemptId: UploadAttemptId;
+    readonly ownerId: string;
+  }): Promise<AttemptForCompletion> {
+    const stored = this.attempts.get(input.attemptId);
+    if (stored === undefined || stored.attempt.ownerId !== input.ownerId) {
+      return null;
+    }
+    if (stored.status === "active") {
+      return { state: "active", attempt: stored.attempt };
+    }
+    if (stored.status === "completed") {
+      const file = this.records.get(stored.attempt.fileId);
+      if (file?.status !== "ready") {
+        throw new Error("completed attempt without ready file");
+      }
+      return { state: "completed", file };
+    }
+    return { state: "terminal", status: stored.status };
+  }
+
+  async getActiveAttemptForTransfer(input: {
+    readonly attemptId: UploadAttemptId;
+  }): Promise<ActiveUploadAttempt | null> {
+    const stored = this.attempts.get(input.attemptId);
+    return stored?.status === "active" ? stored.attempt : null;
+  }
+
+  async completeAttempt(input: {
+    readonly attemptId: UploadAttemptId;
+    readonly ownerId: string;
+    readonly object: {
+      readonly objectKey: ObjectKey;
+      readonly contentType: string;
+      readonly size: number;
+    };
+    readonly completedAt: IsoTimestamp;
+  }): Promise<
+    | { readonly state: "completed"; readonly file: ReadyFileRecord }
+    | { readonly state: "terminal"; readonly status: TerminalAttemptStatus }
+    | null
+  > {
+    const stored = this.attempts.get(input.attemptId);
+    if (stored === undefined || stored.attempt.ownerId !== input.ownerId) {
+      return null;
+    }
+    if (stored.status === "completed") {
+      const existing = this.records.get(stored.attempt.fileId);
+      if (existing?.status !== "ready") {
+        throw new Error("completed attempt without ready file");
+      }
+      return { state: "completed", file: existing };
+    }
+    if (stored.status !== "active") {
+      return { state: "terminal", status: stored.status };
+    }
+    if (Date.parse(stored.attempt.expiresAt) <= Date.parse(input.completedAt)) {
+      this.terminateActive(stored, "expired", input.completedAt);
+      return { state: "terminal", status: "expired" };
+    }
+    if (stored.attempt.objectKey !== input.object.objectKey) {
+      throw new Error("object key mismatch");
+    }
+
+    const pending = this.records.get(stored.attempt.fileId);
+    if (pending?.status !== "pending") {
+      throw new Error("active attempt without pending file");
+    }
+    const ready: ReadyFileRecord = {
+      id: pending.id,
+      ownerId: pending.ownerId,
+      route: pending.route,
+      status: "ready",
+      name: pending.name,
+      contentType: input.object.contentType,
+      size: input.object.size,
+      routeMetadata: pending.routeMetadata,
+      objectKey: input.object.objectKey,
+      createdAt: pending.createdAt,
+      updatedAt: input.completedAt,
+      readyAt: input.completedAt,
+    };
+    this.records.set(ready.id, ready);
+    stored.status = "completed";
+    return { state: "completed", file: ready };
+  }
+
+  async terminateAttempt(input: {
+    readonly attemptId: UploadAttemptId;
+    readonly ownerId: string;
+    readonly status: "failed" | "aborted";
+    readonly terminatedAt: IsoTimestamp;
+  }): Promise<
+    | { readonly state: "terminated"; readonly status: TerminalAttemptStatus }
+    | { readonly state: "completed"; readonly file: ReadyFileRecord }
+    | null
+  > {
+    const stored = this.attempts.get(input.attemptId);
+    if (stored === undefined || stored.attempt.ownerId !== input.ownerId) {
+      return null;
+    }
+    if (stored.status === "completed") {
+      const file = this.records.get(stored.attempt.fileId);
+      if (file?.status !== "ready") {
+        throw new Error("completed attempt without ready file");
+      }
+      return { state: "completed", file };
+    }
+    if (stored.status !== "active") {
+      return { state: "terminated", status: stored.status };
+    }
+
+    this.terminateActive(stored, input.status, input.terminatedAt);
+    return { state: "terminated", status: input.status };
+  }
+
+  async getReadyFile(input: {
+    readonly fileId: FileId;
+  }): Promise<ReadyFileRecord | null> {
+    const file = this.records.get(input.fileId);
+    return file?.status === "ready" ? file : null;
+  }
+
+  async listReadyFilesByOwner(input: {
+    readonly ownerId: string;
+    readonly cursor?: string;
+    readonly limit: number;
+  }): Promise<ReadyFilePage> {
+    return pageReadyFiles(
+      [...this.records.values()].filter(
+        (file): file is ReadyFileRecord =>
+          file.status === "ready" && file.ownerId === input.ownerId,
+      ),
+      input.cursor,
+      input.limit,
+    );
+  }
+
+  async markReadyFileDeleted(input: {
+    readonly fileId: FileId;
+    readonly deletedAt: IsoTimestamp;
+  }): Promise<DeletedFileRecord | null> {
+    const file = this.records.get(input.fileId);
+    if (file === undefined || file.status === "deleted") {
+      return null;
+    }
+    if (file.status !== "ready") {
+      return null;
+    }
+    const deleted: DeletedFileRecord = {
+      ...file,
+      status: "deleted",
+      updatedAt: input.deletedAt,
+      deletedAt: input.deletedAt,
+    };
+    this.records.set(file.id, deleted);
+    this.enqueueCleanup(file.objectKey, "file_deleted");
+    return deleted;
+  }
+
+  async claimExpiredAttempts(input: {
+    readonly now: IsoTimestamp;
+    readonly limit: number;
+  }): Promise<number> {
+    let expired = 0;
+    for (const stored of this.attempts.values()) {
+      if (expired >= input.limit) {
+        break;
+      }
+      if (
+        stored.status === "active" &&
+        Date.parse(stored.attempt.expiresAt) <= Date.parse(input.now)
+      ) {
+        this.terminateActive(stored, "expired", input.now);
+        expired += 1;
+      }
+    }
+    return expired;
+  }
+
+  async claimObjectCleanup(input: {
+    readonly now: IsoTimestamp;
+    readonly leaseExpiresAt: IsoTimestamp;
+    readonly limit: number;
+  }): Promise<readonly ObjectCleanupClaim[]> {
+    const claims: ObjectCleanupClaim[] = [];
+    for (const job of this.cleanupJobs) {
+      if (claims.length >= input.limit) {
+        break;
+      }
+      if (
+        job.claimId !== undefined &&
+        job.leaseExpiresAt !== undefined &&
+        Date.parse(job.leaseExpiresAt) > Date.parse(input.now)
+      ) {
+        continue;
+      }
+      this.claimSequence += 1;
+      job.claimId = `claim-${this.claimSequence}`;
+      job.leaseExpiresAt = input.leaseExpiresAt;
+      claims.push({
+        claimId: job.claimId,
+        objectKey: job.objectKey,
+        reason: job.reason,
+        leaseExpiresAt: input.leaseExpiresAt,
+      });
+    }
+    return claims;
+  }
+
+  async completeObjectCleanup(input: {
+    readonly claimId: string;
+    readonly completedAt: IsoTimestamp;
+  }): Promise<boolean> {
+    const index = this.cleanupJobs.findIndex(
+      (job) =>
+        job.claimId === input.claimId &&
+        job.leaseExpiresAt !== undefined &&
+        Date.parse(job.leaseExpiresAt) > Date.parse(input.completedAt),
+    );
+    if (index < 0) {
+      return false;
+    }
+    this.cleanupJobs.splice(index, 1);
+    return true;
+  }
+
+  async listReadyFilesForReconciliation(input: {
+    readonly cursor?: string;
+    readonly limit: number;
+  }): Promise<ReadyFilePage> {
+    return pageReadyFiles(
+      [...this.records.values()].filter(
+        (file): file is ReadyFileRecord => file.status === "ready",
+      ),
+      input.cursor,
+      input.limit,
+    );
+  }
+
+  private terminateActive(
+    stored: StoredAttempt,
+    status: TerminalAttemptStatus,
+    terminatedAt: IsoTimestamp,
+  ): void {
+    const file = this.records.get(stored.attempt.fileId);
+    if (file?.status !== "pending") {
+      throw new Error("active attempt without pending file");
+    }
+    this.records.set(file.id, {
+      ...file,
+      status,
+      updatedAt: terminatedAt,
+      terminatedAt,
+    });
+    stored.status = status;
+    this.enqueueCleanup(
+      stored.attempt.objectKey,
+      status === "aborted"
+        ? "upload_aborted"
+        : status === "expired"
+          ? "upload_expired"
+          : "upload_failed",
+    );
+  }
+
+  private enqueueCleanup(
+    objectKey: ObjectKey,
+    reason: ObjectCleanupClaim["reason"],
+  ): void {
+    if (!this.cleanupJobs.some((job) => job.objectKey === objectKey)) {
+      this.cleanupJobs.push({ objectKey, reason });
+    }
+  }
+}
+
+function pageReadyFiles(
+  files: readonly ReadyFileRecord[],
+  cursor: string | undefined,
+  limit: number,
+): ReadyFilePage {
+  const ordered = [...files].sort((left, right) =>
+    left.id.localeCompare(right.id),
+  );
+  const start =
+    cursor === undefined
+      ? 0
+      : ordered.findIndex((file) => file.id === cursor) + 1;
+  const page = ordered.slice(Math.max(start, 0), Math.max(start, 0) + limit);
+  const last = page.at(-1);
+  const hasMore = Math.max(start, 0) + page.length < ordered.length;
+  return {
+    files: page,
+    ...(hasMore && last !== undefined ? { nextCursor: last.id } : {}),
+  };
+}
+
+/** Creates a Web stream containing one byte array. */
+export function streamBytes(bytes: Uint8Array): ReadableStream<Uint8Array> {
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(bytes);
+      controller.close();
+    },
+  });
+}
+
+/** Reads a Web byte stream into one byte array. */
+export async function readStream(
+  stream: ReadableStream<Uint8Array>,
+): Promise<Uint8Array> {
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  const reader = stream.getReader();
+  while (true) {
+    const result = await reader.read();
+    if (result.done) {
+      break;
+    }
+    chunks.push(result.value);
+    size += result.value.byteLength;
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
+}
+
+function directObjectKey(url: string, marker: string): ObjectKey {
+  const markerIndex = url.indexOf(marker);
+  if (markerIndex < 0) {
+    throw new Error("invalid fake direct target");
+  }
+  return url.slice(markerIndex + marker.length);
+}

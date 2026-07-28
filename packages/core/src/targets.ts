@@ -1,0 +1,90 @@
+import type { IsoTimestamp, UploadAttemptId } from "./domain.js";
+import { FilepackError } from "./errors.js";
+import type { PreparedDownload, PreparedUpload } from "./object-storage.js";
+
+/** Default same-origin base path used by Filepack handler targets. */
+export const DEFAULT_BASE_PATH = "/api/filepack";
+
+/** Header carrying the local upload capability to the Web handler. */
+export const UPLOAD_CAPABILITY_HEADER = "x-filepack-upload-capability";
+
+/** Browser-ready PUT target returned for an upload attempt. */
+export interface UploadTarget {
+  /** Direct or same-origin relative PUT URL. */
+  readonly url: string;
+  /** Required upload method. */
+  readonly method: "PUT";
+  /** Headers the browser must include during object transfer. */
+  readonly headers: Readonly<Record<string, string>>;
+  /** Timestamp after which the target must not be used. */
+  readonly expiresAt: IsoTimestamp;
+}
+
+/** Normalizes a configured same-origin Filepack base path. */
+export function normalizeBasePath(basePath: string | undefined): string {
+  const value = basePath ?? DEFAULT_BASE_PATH;
+  if (typeof value !== "string" || value.includes("?") || value.includes("#")) {
+    throw new FilepackError("INVALID_CONFIGURATION");
+  }
+
+  const normalized = `/${value.split("/").filter(Boolean).join("/")}`;
+  if (normalized === "/") {
+    throw new FilepackError("INVALID_CONFIGURATION");
+  }
+  return normalized;
+}
+
+/** Projects an adapter upload target into the public upload-plan shape. */
+export function serializeUploadTarget(
+  prepared: PreparedUpload,
+  attemptId: UploadAttemptId,
+  basePath: string,
+): UploadTarget {
+  if (prepared.kind === "direct") {
+    return {
+      url: prepared.url,
+      method: "PUT",
+      headers: prepared.headers,
+      expiresAt: prepared.expiresAt,
+    };
+  }
+
+  if (prepared.capability.length === 0) {
+    throw new FilepackError("STORAGE_UNAVAILABLE");
+  }
+
+  return {
+    url: `${basePath}/uploads/${encodeURIComponent(attemptId)}/content`,
+    method: "PUT",
+    headers: { [UPLOAD_CAPABILITY_HEADER]: prepared.capability },
+    expiresAt: prepared.expiresAt,
+  };
+}
+
+/** Projects an adapter download target into the public download shape. */
+export function serializeDownloadTarget(
+  prepared: PreparedDownload,
+  basePath: string,
+): { readonly url: string; readonly expiresAt: IsoTimestamp } {
+  if (prepared.kind === "direct") {
+    return { url: prepared.url, expiresAt: prepared.expiresAt };
+  }
+
+  if (prepared.capability.length === 0) {
+    throw new FilepackError("DOWNLOAD_UNAVAILABLE");
+  }
+
+  return {
+    url: `${basePath}/downloads/${encodeURIComponent(prepared.capability)}`,
+    expiresAt: prepared.expiresAt,
+  };
+}
+
+/** Creates a download-only Content-Disposition value for an untrusted name. */
+export function createAttachmentDisposition(fileName: string): string {
+  const encoded = Array.from(
+    new TextEncoder().encode(fileName),
+    (byte) => `%${byte.toString(16).toUpperCase().padStart(2, "0")}`,
+  ).join("");
+  return `attachment; filename="download"; filename*=UTF-8''${encoded}`;
+}
