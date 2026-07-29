@@ -19,7 +19,7 @@ Handler-mode targets use:
 
 ```text
 PUT {basePath}/uploads/{attemptId}/content
-GET {basePath}/downloads/{encodeURIComponent(capability)}
+GET {basePath}/downloads/v1.{encodeURIComponent(capability)}
 ```
 
 Local upload capability is sent in `x-filepack-upload-capability`. Add
@@ -34,8 +34,9 @@ lookup may create an orphan, but completion cannot revive a terminal attempt
 and durable cleanup removes the object.
 
 Download capabilities appear in the URL because the approved public download
-target has no request headers. They remain short-lived bearer secrets and are
-URL-encoded as one path segment.
+target has no request headers. They remain short-lived bearer secrets. The
+`v1.` prefix prevents dot-segment normalization. The encoded remainder is one
+wire segment and decodes once to unrestricted opaque capability data.
 
 ## Consequences
 

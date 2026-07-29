@@ -47,6 +47,37 @@ describe("PGlite FileRecordStore contract", () => {
   }
 });
 
+describe("PGlite cursors", () => {
+  it.each([
+    "",
+    "%",
+    "missing-separator",
+    encodeURIComponent("not-a-date\nfile-1"),
+    encodeURIComponent("1\nfile-1"),
+    encodeURIComponent("2026-01-01T00:00:00.000Z\nfile-1\nextra"),
+  ])(
+    "rejects malformed cursor %# with stable request signaling",
+    async (cursor) => {
+      const client = new PGlite();
+      const db = drizzle(client, { schema: filepackRecordsSchema });
+      try {
+        for (const statement of migrationStatements) {
+          await db.execute(sql.raw(statement));
+        }
+        const store = drizzleAdapter(db);
+        await expect(
+          store.listReadyFilesByOwner({ ownerId: "owner-1", cursor, limit: 1 }),
+        ).rejects.toMatchObject({ code: "INVALID_REQUEST" });
+        await expect(
+          store.listReadyFilesForReconciliation({ cursor, limit: 1 }),
+        ).rejects.toMatchObject({ code: "INVALID_REQUEST" });
+      } finally {
+        await client.close();
+      }
+    },
+  );
+});
+
 describe("Drizzle schema and migration", () => {
   it("matches the explicit PostgreSQL schema oracle", async () => {
     expect(getTableName(filepackFiles)).toBe("filepack_files");

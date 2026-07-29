@@ -52,6 +52,7 @@ export class FakeObjectStorage implements ObjectStorage {
 
   uploadKind: "direct" | "handler" = "handler";
   downloadKind: "direct" | "handler" = "handler";
+  nextDownloadCapability: string | undefined;
   failPrepareUpload = false;
   failDelete = false;
   failSeal = false;
@@ -139,7 +140,9 @@ export class FakeObjectStorage implements ObjectStorage {
       };
     }
 
-    const capability = this.nextCapability("download");
+    const capability =
+      this.nextDownloadCapability ?? this.nextCapability("download");
+    this.nextDownloadCapability = undefined;
     this.downloads.set(capability, {
       objectKey: input.objectKey,
       expiresAt: input.expiresAt,

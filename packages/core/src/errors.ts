@@ -1,6 +1,9 @@
 /** Stable machine-readable Filepack failure code. */
 export type FilepackErrorCode =
   | "INVALID_CONFIGURATION"
+  | "INVALID_REQUEST"
+  | "HTTP_ROUTE_NOT_FOUND"
+  | "METHOD_NOT_ALLOWED"
   | "INVALID_ACTOR"
   | "UNAUTHENTICATED"
   | "FORBIDDEN"
@@ -35,6 +38,9 @@ export interface FilepackErrorOptions {
 
 const messages: Readonly<Record<FilepackErrorCode, string>> = {
   INVALID_CONFIGURATION: "Filepack configuration is invalid.",
+  INVALID_REQUEST: "The request is invalid.",
+  HTTP_ROUTE_NOT_FOUND: "The requested Filepack route does not exist.",
+  METHOD_NOT_ALLOWED: "The request method is not allowed.",
   INVALID_ACTOR: "The authenticated actor is invalid.",
   UNAUTHENTICATED: "Authentication is required.",
   FORBIDDEN: "This operation is not allowed.",

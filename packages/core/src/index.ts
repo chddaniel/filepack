@@ -14,6 +14,11 @@ export {
   type UploadPlan,
 } from "./filepack.js";
 export {
+  type AuthHook,
+  type FilepackHandler,
+  type FilepackHandlerOptions,
+} from "./handler.js";
+export {
   type ActiveUploadAttempt,
   type AttemptForCompletion,
   type DeletedFileRecord,

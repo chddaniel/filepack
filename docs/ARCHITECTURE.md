@@ -2,8 +2,8 @@
 
 > Status: approved v0 target architecture. M1 implements the direct core
 > lifecycle and adapter contracts. M2 implements memory and Drizzle/PostgreSQL
-> record stores. M3 implements local, S3, and R2 object storage through D-028;
-> later sections label pending surfaces.
+> record stores. M3 implements local, S3, and R2 object storage through D-028.
+> M4 implements the Web handler through D-029.
 
 ## Vision
 
@@ -62,8 +62,8 @@ Owns route definitions, validation, file lifecycle, errors, and shared types.
 It does not know about React, Next.js, S3, R2, or Chatpack.
 
 M1 implements the trusted direct API. Core also owns the Web-standard
-`Request -> Response` handler when M4 adds it. `handler()` will default to
-`/api/filepack` and accept `basePath`, with generic `fetch` plus verb aliases
+`Request -> Response` handler added in M4. `handler()` defaults to
+`/api/filepack` and accepts `basePath`, with generic `fetch` plus verb aliases
 for framework route files. Future framework packages may only wrap this
 handler; no `@filepack/server` package exists in v0.
 
@@ -79,7 +79,7 @@ validated MIME types to lowercase and limits metadata to depth 64, 10,000
 nodes, and 1 MiB encoded JSON. Clients consume exported router types only,
 never a server instance at runtime.
 
-### Server — M4 target
+### Server
 
 M4 exposes a Web-standard `Request -> Response` handler. Framework packages
 only adapt that handler.
@@ -89,6 +89,11 @@ Filepack derives each record owner from `actor.id`; no request body may select
 an owner. Routes may reject upload creation with `authorizeUpload`. Metadata,
 download, and deletion are owner-only unless the host's global
 `authorizeFile` hook explicitly permits the requested action.
+
+Control routes authenticate once through the host hook. Capability upload and
+download routes do not use session authentication. The handler accepts strict
+JSON and query shapes, returns safe stable error JSON, and never exposes
+maintenance operations.
 
 ### Client
 

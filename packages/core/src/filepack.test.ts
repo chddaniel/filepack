@@ -131,7 +131,9 @@ describe("Filepack lifecycle", () => {
       actor: owner,
       fileId: plan.fileId,
     });
-    expect(download.url).toMatch(/^\/custom\/filepack\/downloads\/download-/);
+    expect(download.url).toMatch(
+      /^\/custom\/filepack\/downloads\/v1\.download-/,
+    );
     expect(fixture.storage.preparedDownloads[0]?.contentDisposition).toMatch(
       /^attachment;/,
     );

@@ -1,7 +1,7 @@
 # Filepack security
 
-> Status: core validation, record adapters, and storage adapters are
-> implemented through D-028. The Web handler remains pending.
+> Status: core validation, record adapters, storage adapters, and Web handler
+> are implemented through D-029.
 
 ## Trust boundary
 
@@ -9,7 +9,7 @@ Browser input, file descriptors, file names, declared content types, byte
 sizes, upload target URLs, and completion requests are untrusted. M1 direct
 operations accept a trusted host actor, validate route input, authorize
 operations, create object keys, and verify storage objects before readiness.
-M4 will add the handler authentication and serialization boundary.
+M4 adds the handler authentication and serialization boundary.
 
 Storage credentials never enter the browser. Upload and download targets are
 temporary bearer capabilities, not file identity.
@@ -22,6 +22,14 @@ Local upload capability travels only in `x-filepack-upload-capability`, not in
 the URL. Before accepting bytes, the handler requires the attempt to remain
 active and the declared content type to match. Storage independently validates
 capability binding and expiry.
+
+Control routes call the host auth hook exactly once. Capability transfer routes
+do not call it. Handler JSON has fixed input fields and a 2 MiB body limit.
+Unknown query fields are rejected. Safe error JSON never includes causes,
+object keys, owner IDs, provider data, or credentials.
+
+The host remains responsible for session security, CSRF protection, rate
+limits, quotas, request logging, and deployment CORS policy.
 
 Local storage hashes object keys into fixed filenames and publishes completed
 objects atomically. Temporary files use create-exclusive, no-follow opens and

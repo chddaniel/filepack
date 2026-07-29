@@ -26,6 +26,7 @@
     "@filepack/core": "workspace:*"
   },
   "devDependencies": {
+    "@filepack/adapter-memory": "workspace:*",
     "@filepack/eslint-config": "workspace:*",
     "@filepack/typescript-config": "workspace:*",
     "@types/node": "^20.0.0",

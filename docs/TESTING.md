@@ -1,8 +1,8 @@
 # Filepack testing strategy
 
 > Status: approved in D-015. M1 runner-neutral suites, M2 record-adapter
-> coverage, and M3 storage coverage are implemented through D-028; later
-> integration layers remain milestone work.
+> coverage, M3 storage coverage, and M4 handler coverage are implemented
+> through D-029.
 
 Every critical invariant needs fresh evidence:
 
@@ -43,3 +43,9 @@ PostgreSQL CI job uses independent driver connections to prove row-lock and
 `SKIP LOCKED` behavior for lifecycle and cleanup workers. Local runs enable it
 with `FILEPACK_POSTGRES_URL`. PGlite also applies the additive D-028 migration
 to an M2-shaped schema and verifies linked and orphan cleanup backfills.
+
+M4 runs real `Request` and `Response` tests for strict routing, auth count,
+safe serialization, streamed JSON limits, local capability transfer, base-path
+isolation, retry semantics, and download headers. A package integration test
+uses concrete local storage and memory record adapters for upload,
+verification, download, and deletion.

@@ -409,7 +409,7 @@ describe("handler target projection", () => {
         basePath,
       ),
     ).toEqual({
-      url: "/filepack/downloads/download%20%2F%20one",
+      url: "/filepack/downloads/v1.download%20%2F%20one",
       expiresAt,
     });
   });

@@ -21,7 +21,7 @@ Official Turborepo scaffold with pnpm workspaces:
 
 - `apps/docs` — documentation site
 - `apps/web` — playground application
-- `packages/core` — framework-neutral lifecycle and adapter contracts
+- `packages/core` — framework-neutral lifecycle, handler, and adapter contracts
 - `packages/adapter-memory` — development and test record persistence
 - `packages/adapter-drizzle` — transactional PostgreSQL record persistence
 - `packages/storage-local` — development-only local object storage
@@ -51,10 +51,10 @@ pnpm --filter filepack-docs dev
 ## Package boundaries
 
 ```text
-@filepack/core                 # implemented in M1
+@filepack/core                 # lifecycle M1; Web handler M4
 @filepack/client
-@filepack/storage-s3             # implemented in M3
-@filepack/storage-local          # implemented in M3
+@filepack/storage-s3           # implemented in M3
+@filepack/storage-local        # implemented in M3
 @filepack/adapter-memory       # implemented in M2
 @filepack/adapter-drizzle      # implemented in M2
 @filepack/chatpack

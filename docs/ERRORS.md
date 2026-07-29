@@ -1,7 +1,6 @@
 # Filepack errors and recovery
 
-> Status: public M1 errors approved in D-020 and implemented in M1. HTTP mapping
-> and handler JSON remain M4 work.
+> Status: stable errors and HTTP mapping are implemented through D-029.
 
 Every expected failure is a `FilepackError` with stable machine-readable code,
 safe message, retryability, and server-only underlying cause. Handler JSON and
@@ -13,6 +12,9 @@ or internal object keys.
 ```ts
 export type FilepackErrorCode =
   | "INVALID_CONFIGURATION"
+  | "INVALID_REQUEST"
+  | "HTTP_ROUTE_NOT_FOUND"
+  | "METHOD_NOT_ALLOWED"
   | "INVALID_ACTOR"
   | "UNAUTHENTICATED"
   | "FORBIDDEN"
@@ -66,6 +68,26 @@ These codes default to retryable:
 All other codes default to non-retryable. Trusted core code may override the
 default only when the same code can represent either temporary or permanent
 provider behavior.
+
+## HTTP mapping
+
+| Status | Codes                                                                                   |
+| ------ | --------------------------------------------------------------------------------------- |
+| 400    | `INVALID_REQUEST`, invalid route input or metadata, invalid descriptors, too many files |
+| 401    | `UNAUTHENTICATED`, `INVALID_ACTOR`                                                      |
+| 403    | `FORBIDDEN`                                                                             |
+| 404    | HTTP route, upload route, file, attempt, or download unavailable                        |
+| 405    | `METHOD_NOT_ALLOWED`, with `Allow`                                                      |
+| 409    | terminal or conflicting attempt, object not ready, cleanup lease lost                   |
+| 410    | `UPLOAD_ATTEMPT_EXPIRED`                                                                |
+| 413    | `FILE_TOO_LARGE`                                                                        |
+| 415    | `FILE_TYPE_NOT_ALLOWED`                                                                 |
+| 422    | `OBJECT_MISMATCH`                                                                       |
+| 503    | storage or record store unavailable                                                     |
+| 500    | invalid configuration or internal error                                                 |
+
+Handler JSON includes only `code`, safe `message`, and `retryable`. It never
+serializes `cause` or trusted record/storage fields.
 
 ## Recovery behavior
 

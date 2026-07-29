@@ -7,22 +7,23 @@
  * @module
  */
 
-import type {
-  ActiveUploadAttempt,
-  AttemptForCompletion,
-  DeletedFileRecord,
-  FileId,
-  FileRecord,
-  FileRecordStore,
-  IsoTimestamp,
-  ObjectCleanupClaim,
-  ObjectCleanupTarget,
-  ObjectKey,
-  PendingFileRecord,
-  ReadyFilePage,
-  ReadyFileRecord,
-  TerminalAttemptStatus,
-  UploadAttemptId,
+import {
+  FilepackError,
+  type ActiveUploadAttempt,
+  type AttemptForCompletion,
+  type DeletedFileRecord,
+  type FileId,
+  type FileRecord,
+  type FileRecordStore,
+  type IsoTimestamp,
+  type ObjectCleanupClaim,
+  type ObjectCleanupTarget,
+  type ObjectKey,
+  type PendingFileRecord,
+  type ReadyFilePage,
+  type ReadyFileRecord,
+  type TerminalAttemptStatus,
+  type UploadAttemptId,
 } from "@filepack/core";
 
 interface StoredAttempt {
@@ -506,15 +507,22 @@ function decodeCursor(cursor: string): ReadyCursor {
   let decoded: string;
   try {
     decoded = decodeURIComponent(cursor);
-  } catch {
-    throw new Error("Invalid ready-file cursor.");
+  } catch (cause) {
+    throw new FilepackError("INVALID_REQUEST", { cause });
   }
   const separator = decoded.indexOf("\n");
-  if (separator <= 0 || separator === decoded.length - 1) {
-    throw new Error("Invalid ready-file cursor.");
+  const readyAt = decoded.slice(0, separator);
+  if (
+    separator <= 0 ||
+    separator === decoded.length - 1 ||
+    decoded.indexOf("\n", separator + 1) !== -1 ||
+    !Number.isFinite(Date.parse(readyAt)) ||
+    new Date(readyAt).toISOString() !== readyAt
+  ) {
+    throw new FilepackError("INVALID_REQUEST");
   }
   return {
-    readyAt: decoded.slice(0, separator),
+    readyAt,
     id: decoded.slice(separator + 1),
   };
 }

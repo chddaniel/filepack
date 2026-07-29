@@ -75,7 +75,7 @@ export function serializeDownloadTarget(
   }
 
   return {
-    url: `${basePath}/downloads/${encodeURIComponent(prepared.capability)}`,
+    url: `${basePath}/downloads/v1.${encodeURIComponent(prepared.capability)}`,
     expiresAt: prepared.expiresAt,
   };
 }

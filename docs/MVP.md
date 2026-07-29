@@ -1,8 +1,8 @@
 # Filepack — v0 MVP
 
-> Status: approved v0 target. The direct core lifecycle, record adapters, and
-> object-storage adapters are implemented through D-028. Handler and client
-> remain later milestones.
+> Status: approved v0 target. The direct core lifecycle, record adapters,
+> object-storage adapters, and Web handler are implemented through D-029.
+> Browser client remains a later milestone.
 
 ## Goal
 
@@ -76,9 +76,8 @@ router alias; they do not import a server instance at runtime.
 
 The core factory is `createFilepack`; its direct lifecycle operations are
 implemented in M1. Local, S3, and R2 adapter configuration is implemented in
-M3, including settlement-aware cleanup from D-028. Browser-client names,
-remaining HTTP paths, and handler serialization
-remain pending.
+M3, including settlement-aware cleanup from D-028. D-029 fixes handler paths
+and serialization. Browser-client names remain pending.
 
 ```ts
 import { z } from "zod";

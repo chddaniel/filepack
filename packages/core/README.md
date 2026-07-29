@@ -7,12 +7,22 @@ contracts.
 pnpm add @filepack/core
 ```
 
-The main export provides `createFilepack`, `route`, stable errors, domain types,
-and the `ObjectStorage` and `FileRecordStore` contracts. Adapter packages use
-runner-neutral contract cases from `@filepack/core/testing`.
+The main export provides `createFilepack`, `route`, the Web-standard handler,
+stable errors, domain types, and the `ObjectStorage` and `FileRecordStore`
+contracts. Adapter packages use runner-neutral contract cases from
+`@filepack/core/testing`.
+
+```ts
+const filepack = createFilepack({ routes, storage, records });
+const handler = filepack.handler({
+  auth: async (request) => getActor(request),
+});
+
+export const { GET, POST, PUT, DELETE } = handler;
+```
 
 See the repository
 [API reference](https://github.com/chddaniel/filepack/blob/main/docs/API_REFERENCE.md)
 for the approved direct lifecycle surface. Terminal attempts use trusted
-zero-byte object markers and durable settlement cleanup. Web handler and
-browser client remain separate milestones.
+zero-byte object markers and durable settlement cleanup. Browser client remains
+a separate milestone.

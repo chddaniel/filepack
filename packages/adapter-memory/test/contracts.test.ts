@@ -62,3 +62,26 @@ describe("memory isolation", () => {
     }
   });
 });
+
+describe("memory cursors", () => {
+  it.each([
+    "",
+    "%",
+    "missing-separator",
+    encodeURIComponent("not-a-date\nfile-1"),
+    encodeURIComponent("1\nfile-1"),
+    encodeURIComponent("2026-01-01T00:00:00.000Z\nfile-1\nextra"),
+  ])(
+    "rejects malformed cursor %# with stable request signaling",
+    async (cursor) => {
+      const store = memoryAdapter();
+
+      await expect(
+        store.listReadyFilesByOwner({ ownerId: "owner-1", cursor, limit: 1 }),
+      ).rejects.toMatchObject({ code: "INVALID_REQUEST" });
+      await expect(
+        store.listReadyFilesForReconciliation({ cursor, limit: 1 }),
+      ).rejects.toMatchObject({ code: "INVALID_REQUEST" });
+    },
+  );
+});

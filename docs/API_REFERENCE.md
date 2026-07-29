@@ -1,8 +1,8 @@
 # Filepack API reference
 
-> Status: core contracts, record adapters, and object-storage adapters are
-> implemented through D-028. M4 adds the Web handler surface; M5 adds the
-> browser client without changing these direct lifecycle contracts.
+> Status: core contracts, record adapters, object-storage adapters, and Web
+> handler are implemented through D-029. M5 adds the browser client without
+> changing these direct lifecycle contracts.
 
 ## Shared types
 
@@ -517,6 +517,10 @@ persist that marker and release its exact lease generation until the deadline.
 replaced lease. Maintenance traversal is never exposed by handler or client
 APIs.
 
+Listing cursors are opaque to handler clients. Record adapters return
+`INVALID_REQUEST` for an empty or malformed cursor so the handler preserves the
+stable `400` request boundary instead of reporting store unavailability.
+
 `markReadyFileDeleted` returns both the tombstone and its persisted cleanup
 target. Core uses that exact `deleteAfter` after restarts or configuration
 changes. A repeated deletion re-enqueues missing cleanup work before returning
@@ -593,6 +597,8 @@ this settlement window.
 
 ```ts
 export interface FilepackApi<TRouter extends FilepackRouter> {
+  handler(options: FilepackHandlerOptions): FilepackHandler;
+
   createUploadPlans<TRoute extends keyof TRouter & string>(input: {
     readonly actor: FilepackActor;
     readonly route: TRoute;
@@ -669,7 +675,7 @@ export declare function createFilepack<const TRouter extends FilepackRouter>(
 
 All direct operations take an explicit trusted actor. `basePath` defaults to
 `/api/filepack`; direct operations use the instance value when serializing
-same-origin handler targets. M4 adds `handler({ auth, basePath? })` in core. A
+same-origin handler targets. `handler({ auth, basePath? })` is in core. A
 handler-local override applies only to operations invoked through that handler;
 otherwise the handler uses the instance value. Base paths normalize to one
 leading slash and no trailing slash.
@@ -678,13 +684,41 @@ Handler-mode targets use these exact same-origin relative paths:
 
 ```text
 PUT {basePath}/uploads/{attemptId}/content
-GET {basePath}/downloads/{encodeURIComponent(capability)}
+GET {basePath}/downloads/v1.{encodeURIComponent(capability)}
 ```
 
 Local upload targets include the capability in the
 `x-filepack-upload-capability` header. Local download targets include the
 capability in the URL because their approved public result has no request
-headers.
+headers. The handler requires the `v1.` wire prefix, decodes the remaining
+segment once, and treats decoded slash, backslash, dot, percent, and Unicode
+characters as opaque capability data.
+
+## Web handler
+
+```ts
+export type AuthHook = (
+  request: Request,
+) => FilepackActor | null | Promise<FilepackActor | null>;
+
+export interface FilepackHandlerOptions {
+  readonly auth: AuthHook;
+  readonly basePath?: string;
+}
+
+export interface FilepackHandler {
+  readonly GET: (request: Request) => Promise<Response>;
+  readonly POST: (request: Request) => Promise<Response>;
+  readonly PUT: (request: Request) => Promise<Response>;
+  readonly DELETE: (request: Request) => Promise<Response>;
+  readonly fetch: (request: Request) => Promise<Response>;
+}
+```
+
+All verb aliases reference the same dispatcher. Control routes call `auth`
+exactly once. Local upload and download capability routes do not call `auth`.
+See [`UPLOAD_PROTOCOL.md`](./UPLOAD_PROTOCOL.md) for exact paths, JSON shapes,
+limits, and status codes. Maintenance operations remain direct-only.
 
 ## Adapter testing subpath
 

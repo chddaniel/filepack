@@ -209,6 +209,9 @@ importers:
         specifier: workspace:*
         version: link:../core
     devDependencies:
+      '@filepack/adapter-memory':
+        specifier: workspace:*
+        version: link:../adapter-memory
       '@filepack/eslint-config':
         specifier: workspace:*
         version: link:../eslint-config

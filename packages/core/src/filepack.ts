@@ -29,6 +29,11 @@ import type {
   ObjectCleanupClaim,
 } from "./file-record-store.js";
 import {
+  createFilepackHandler,
+  type FilepackHandler,
+  type FilepackHandlerOptions,
+} from "./handler.js";
+import {
   generateFileId,
   generateObjectKey,
   generateUploadAttemptId,
@@ -90,6 +95,9 @@ export interface UploadPlan {
 
 /** Framework-neutral direct server API for the Filepack file lifecycle. */
 export interface FilepackApi<TRouter extends FilepackRouter> {
+  /** Creates a Web-standard handler bound to this Filepack instance. */
+  handler(options: FilepackHandlerOptions): FilepackHandler;
+
   /** Validates and authorizes descriptors before creating upload plans. */
   createUploadPlans<TRoute extends keyof TRouter & string>(input: {
     readonly actor: FilepackActor;
@@ -182,7 +190,20 @@ export function createFilepack<const TRouter extends FilepackRouter>(
     config.cleanupSettlementSeconds ?? DEFAULT_CLEANUP_SETTLEMENT_SECONDS,
   );
 
-  return {
+  const api: FilepackApi<TRouter> = {
+    handler(options) {
+      return createFilepackHandler(
+        {
+          api,
+          storage: config.storage,
+          records: config.records,
+          instanceBasePath: basePath,
+          apiForBasePath: (handlerBasePath) =>
+            createFilepack({ ...config, basePath: handlerBasePath }),
+        },
+        options,
+      );
+    },
     async createUploadPlans(input) {
       validateActor(input.actor);
       const routeDefinition = getRuntimeRoute(config.routes, input.route);
@@ -516,6 +537,7 @@ export function createFilepack<const TRouter extends FilepackRouter>(
       };
     },
   };
+  return api;
 }
 
 async function getReadyFile(

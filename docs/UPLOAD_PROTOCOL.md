@@ -1,7 +1,6 @@
 # Filepack v0 upload protocol
 
-> Status: approved through D-028. Exact HTTP error mapping and JSON
-> serialization conventions remain M4 decisions.
+> Status: implemented through D-029.
 
 ## Boundary
 
@@ -26,12 +25,40 @@ lifetime.
 
 Paths below are relative to Filepack's handler base path.
 
-| Operation      | Method and path                     | Trusted auth      | Input                                                                          | Result                                                                               | Idempotency                                                   |
-| -------------- | ----------------------------------- | ----------------- | ------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------ | ------------------------------------------------------------- |
-| Create plans   | `POST /uploads`                     | required          | Route name, raw route input, ordered file descriptors (`name`, `type`, `size`) | One pending record, active attempt, and PUT target per descriptor, in matching order | A new call creates new plans; request-id behavior is deferred |
-| Transfer bytes | `PUT target.url`                    | target capability | File bytes and exact target headers                                            | Provider/local write result                                                          | Create-only; retry after uncertain result must complete first |
-| Complete       | `POST /uploads/:attemptId/complete` | required          | No client file metadata                                                        | Verified ready file record                                                           | Repeated successful calls return same ready record            |
-| Abort          | `POST /uploads/:attemptId/abort`    | required          | None                                                                           | `{ status: "aborted" }`                                                              | Repeated calls leave attempt aborted                          |
+| Operation        | Method and path                     | Authority         | Input                            | Result                       |
+| ---------------- | ----------------------------------- | ----------------- | -------------------------------- | ---------------------------- |
+| Create plans     | `POST /uploads`                     | host auth         | `{ route, routeInput?, files }`  | `201 { plans }`              |
+| Transfer bytes   | `PUT /uploads/:attemptId/content`   | capability header | exact content type and byte body | `204`                        |
+| Complete         | `POST /uploads/:attemptId/complete` | host auth         | no operation input               | `200 { file }`               |
+| Abort            | `POST /uploads/:attemptId/abort`    | host auth         | no operation input               | `200 { status: "aborted" }`  |
+| List files       | `GET /files?cursor&limit`           | host auth         | strict optional query            | `200 { files, nextCursor? }` |
+| Get file         | `GET /files/:fileId`                | host auth         | none                             | `200 { file }`               |
+| Prepare download | `POST /files/:fileId/download`      | host auth         | no operation input               | `200 { url, expiresAt }`     |
+| Delete file      | `DELETE /files/:fileId`             | host auth         | none                             | `200 { status: "deleted" }`  |
+| Download bytes   | `GET /downloads/v1.:capability`     | URL capability    | none                             | attachment byte stream       |
+
+All paths are relative to the normalized handler base path. Matching is exact.
+A recognized path with the wrong method returns `405` and `Allow`. Other paths
+return `404`.
+
+POST control requests require `application/json`. The create-plans body is
+decoded as strict UTF-8 while streaming and is limited to 2 MiB. Unknown
+top-level fields are invalid. List queries reject unknown or duplicate fields.
+Malformed and empty cursors are invalid requests. Complete, abort, and prepare
+download accept no operation body; any non-null body is invalid. All JSON
+responses use `Cache-Control: no-store`.
+
+Handler errors use this safe envelope:
+
+```json
+{
+  "error": {
+    "code": "INVALID_REQUEST",
+    "message": "The request is invalid.",
+    "retryable": false
+  }
+}
+```
 
 The server validates descriptors and route input before creating a plan.
 Descriptors are untrusted preflight data, not final file facts. The response
@@ -81,13 +108,15 @@ direct-upload topology.
 Handler-mode private downloads use:
 
 ```text
-GET {basePath}/downloads/{encodeURIComponent(capability)}
+GET {basePath}/downloads/v1.{encodeURIComponent(capability)}
 ```
 
-The capability is object-bound, short-lived, and redeemed through
-`openDownload`. It appears in the URL because the approved download-target
-shape has no request headers. Unknown and expired capabilities return the same
-unavailable result.
+The `v1.` wire prefix prevents URL dot-segment normalization. The handler
+requires the prefix, decodes the remaining segment once, and passes the opaque
+capability to `openDownload`. Encoded slash, backslash, dot, dot-dot, percent,
+and Unicode values remain capability data. Adapters do not need to restrict
+capabilities to base64url. Empty, malformed, unknown, and expired values expose
+no object metadata.
 
 ## Completion and verification
 

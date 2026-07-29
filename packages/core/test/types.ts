@@ -37,6 +37,10 @@ const api = createFilepack({
   records: new FakeFileRecordStore(),
 });
 
+const handler = api.handler({ auth: () => ({ id: "owner" }) });
+const dispatch: (request: Request) => Promise<Response> = handler.fetch;
+void dispatch;
+
 void api.createUploadPlans({
   actor: { id: "owner" },
   route: "documents",

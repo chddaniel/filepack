@@ -1,6 +1,6 @@
 # Filepack API design
 
-> Status: public TypeScript contract implemented through D-028. Exact
+> Status: public TypeScript contract implemented through D-029. Exact
 > declarations live in `API_REFERENCE.md`.
 
 ## Router declaration
@@ -40,7 +40,7 @@ bundles.
 
 ## Auth and authorization
 
-`auth(request)` resolves the host actor once for every handler request. It
+`auth(request)` resolves the host actor once for every control request. It
 returns `FilepackActor | null`, where `FilepackActor` has a non-empty `id` and
 may carry host-defined fields for authorization hooks.
 
@@ -62,9 +62,7 @@ owner-scoped and has no broadening hook in v0.
 - Record and storage operations: exact declarations in `API_REFERENCE.md`
 - Errors: exact codes and class declaration in `ERRORS.md`
 
-File-management HTTP paths, handler serialization, browser-client factory and
-operation names, and hooks beyond approved authorization remain deferred to
-their ordered milestones.
+Browser-client factory and operation names remain deferred to M5.
 
 ## Handler boundary
 
@@ -79,14 +77,23 @@ override applies only to calls made through that handler. Both default to
 `/api/filepack` and normalize to one leading slash with no trailing slash.
 
 Upload planning, completion, and abort use the paths approved in
-`UPLOAD_PROTOCOL.md`. Other file-management paths and exact request/response
-serialization remain pending.
+`UPLOAD_PROTOCOL.md`. D-029 fixes file-management paths and exact
+request/response serialization.
+
+Control routes authenticate exactly once. Capability-transfer routes use only
+their temporary capability and never call the host auth hook. POST control
+requests require `application/json`. Upload planning accepts only `route`,
+`routeInput`, and `files` in a streamed JSON body limited to 2 MiB. File
+listing accepts only one `cursor` and one positive integer `limit`. JSON
+responses use `no-store`.
 
 Handler-mode byte targets are fixed before M4 because trusted direct operations
 must serialize them: upload uses
 `PUT {basePath}/uploads/{attemptId}/content` with
 `x-filepack-upload-capability`; download uses
-`GET {basePath}/downloads/{capability}`.
+`GET {basePath}/downloads/v1.{encodeURIComponent(capability)}`. The versioned
+prefix prevents URL dot-segment normalization and lets opaque adapter
+capabilities round-trip without a base64url restriction.
 
 Completion first performs an owner-scoped semantic attempt lookup. An active
 attempt supplies the generated object key and expected facts needed for storage
