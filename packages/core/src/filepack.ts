@@ -10,6 +10,7 @@ import type {
   FilepackActor,
   FilepackFile,
   IsoTimestamp,
+  ObjectCleanupTarget,
   PendingFileRecord,
   ReadyFileRecord,
   TerminalAttemptStatus,
@@ -23,7 +24,10 @@ import {
   FilepackError,
   isFilepackError,
 } from "./errors.js";
-import type { FileRecordStore } from "./file-record-store.js";
+import type {
+  FileRecordStore,
+  ObjectCleanupClaim,
+} from "./file-record-store.js";
 import {
   generateFileId,
   generateObjectKey,
@@ -52,6 +56,7 @@ const DEFAULT_PAGE_LIMIT = 50;
 const MAX_PAGE_LIMIT = 100;
 const DEFAULT_MAINTENANCE_LIMIT = 100;
 const DEFAULT_CLEANUP_LEASE_SECONDS = 60;
+const DEFAULT_CLEANUP_SETTLEMENT_SECONDS = 604_800;
 
 /** Dependencies and instance-level policy for a Filepack core API. */
 export interface FilepackConfig<TRouter extends FilepackRouter> {
@@ -69,6 +74,8 @@ export interface FilepackConfig<TRouter extends FilepackRouter> {
   readonly uploadTargetTtlSeconds?: number;
   /** Download target lifetime in seconds. Defaults to 60. */
   readonly downloadTargetTtlSeconds?: number;
+  /** Marker settlement window after upload expiry. Defaults to 604800. */
+  readonly cleanupSettlementSeconds?: number;
 }
 
 /** Server-created record identity and short-lived object transfer target. */
@@ -142,6 +149,8 @@ export interface FilepackApi<TRouter extends FilepackRouter> {
     readonly leaseSeconds?: number;
   }): Promise<{
     readonly claimed: number;
+    readonly sealed: number;
+    readonly deferred: number;
     readonly deleted: number;
     readonly failed: number;
   }>;
@@ -168,6 +177,9 @@ export function createFilepack<const TRouter extends FilepackRouter>(
   );
   const downloadTtl = validatePositiveInteger(
     config.downloadTargetTtlSeconds ?? DEFAULT_DOWNLOAD_TTL_SECONDS,
+  );
+  const cleanupSettlement = validateNonNegativeInteger(
+    config.cleanupSettlementSeconds ?? DEFAULT_CLEANUP_SETTLEMENT_SECONDS,
   );
 
   return {
@@ -209,6 +221,7 @@ export function createFilepack<const TRouter extends FilepackRouter>(
             expectedSize: descriptor.size,
             createdAt: now,
             expiresAt,
+            deleteAfter: addSeconds(expiresAt, cleanupSettlement),
           };
 
           await callRecordStore(() =>
@@ -232,14 +245,19 @@ export function createFilepack<const TRouter extends FilepackRouter>(
         return plans;
       } catch (cause) {
         await Promise.allSettled(
-          createdAttempts.map((attemptId) =>
-            config.records.terminateAttempt({
+          createdAttempts.map(async (attemptId) => {
+            const termination = await config.records.terminateAttempt({
               attemptId,
               ownerId: input.actor.id,
               status: "failed",
               terminatedAt: nowIso(),
-            }),
-          ),
+            });
+            if (termination?.state === "terminated") {
+              await config.storage.sealObject({
+                objectKey: termination.cleanup.objectKey,
+              });
+            }
+          }),
         );
         throw normalizeOperationalError(cause);
       }
@@ -260,11 +278,26 @@ export function createFilepack<const TRouter extends FilepackRouter>(
         return toFilepackFile(lookup.file);
       }
       if (lookup.state === "terminal") {
+        await sealCleanup(config.storage, lookup.cleanup);
         throw terminalAttemptError(lookup.status);
       }
 
       const now = nowIso();
       if (Date.parse(lookup.attempt.expiresAt) <= Date.parse(now)) {
+        const termination = await callRecordStore(() =>
+          config.records.terminateAttempt({
+            attemptId: input.attemptId,
+            ownerId: input.actor.id,
+            status: "expired",
+            terminatedAt: now,
+          }),
+        );
+        if (termination?.state === "completed") {
+          return toFilepackFile(termination.file);
+        }
+        if (termination?.state === "terminated") {
+          await sealCleanup(config.storage, termination.cleanup);
+        }
         throw new FilepackError("UPLOAD_ATTEMPT_EXPIRED");
       }
 
@@ -293,6 +326,9 @@ export function createFilepack<const TRouter extends FilepackRouter>(
         if (termination?.state === "completed") {
           return toFilepackFile(termination.file);
         }
+        if (termination?.state === "terminated") {
+          await sealCleanup(config.storage, termination.cleanup);
+        }
         throw new FilepackError("OBJECT_MISMATCH");
       }
 
@@ -312,6 +348,7 @@ export function createFilepack<const TRouter extends FilepackRouter>(
         throw new FilepackError("UPLOAD_ATTEMPT_NOT_FOUND");
       }
       if (completion.state === "terminal") {
+        await sealCleanup(config.storage, completion.cleanup);
         throw terminalAttemptError(completion.status);
       }
       return toFilepackFile(completion.file);
@@ -333,6 +370,7 @@ export function createFilepack<const TRouter extends FilepackRouter>(
       if (result.state === "completed") {
         throw new FilepackError("UPLOAD_CONFLICT");
       }
+      await sealCleanup(config.storage, result.cleanup);
       if (result.status !== "aborted") {
         throw terminalAttemptError(result.status);
       }
@@ -392,27 +430,22 @@ export function createFilepack<const TRouter extends FilepackRouter>(
       const existing = await callRecordStore(() =>
         config.records.getReadyFile({ fileId: input.fileId }),
       );
-      if (existing === null) {
-        return { status: "deleted" };
+      if (existing !== null) {
+        await authorizeFileAccess(
+          config.authorizeFile,
+          input.actor,
+          existing,
+          "delete",
+        );
       }
-      await authorizeFileAccess(
-        config.authorizeFile,
-        input.actor,
-        existing,
-        "delete",
-      );
-      const deleted = await callRecordStore(() =>
+      const deletion = await callRecordStore(() =>
         config.records.markReadyFileDeleted({
           fileId: input.fileId,
           deletedAt: nowIso(),
         }),
       );
-      if (deleted !== null) {
-        try {
-          await config.storage.deleteObject({ objectKey: deleted.objectKey });
-        } catch {
-          // Durable cleanup remains queued by markReadyFileDeleted.
-        }
+      if (deletion !== null) {
+        await sealCleanup(config.storage, deletion.cleanup);
       }
       return { status: "deleted" };
     },
@@ -421,10 +454,16 @@ export function createFilepack<const TRouter extends FilepackRouter>(
       const limit = validateMaintenanceLimit(
         input.limit ?? DEFAULT_MAINTENANCE_LIMIT,
       );
-      const expired = await callRecordStore(() =>
-        config.records.claimExpiredAttempts({ now: nowIso(), limit }),
+      const now = nowIso();
+      const claims = await callRecordStore(() =>
+        config.records.claimExpiredAttempts({
+          now,
+          leaseExpiresAt: addSeconds(now, DEFAULT_CLEANUP_LEASE_SECONDS),
+          limit,
+        }),
       );
-      return { expired };
+      await processCleanupClaims(config.storage, config.records, claims);
+      return { expired: claims.length };
     },
 
     async runObjectCleanup(input = {}) {
@@ -443,25 +482,12 @@ export function createFilepack<const TRouter extends FilepackRouter>(
         }),
       );
 
-      let deleted = 0;
-      let failed = 0;
-      for (const claim of claims) {
-        try {
-          await config.storage.deleteObject({ objectKey: claim.objectKey });
-          const completed = await config.records.completeObjectCleanup({
-            claimId: claim.claimId,
-            completedAt: nowIso(),
-          });
-          if (completed) {
-            deleted += 1;
-          } else {
-            failed += 1;
-          }
-        } catch {
-          failed += 1;
-        }
-      }
-      return { claimed: claims.length, deleted, failed };
+      const result = await processCleanupClaims(
+        config.storage,
+        config.records,
+        claims,
+      );
+      return { claimed: claims.length, ...result };
     },
 
     async reconcileReadyFiles(input = {}) {
@@ -501,6 +527,69 @@ async function getReadyFile(
     throw new FilepackError("FILE_NOT_FOUND");
   }
   return file;
+}
+
+async function sealCleanup(
+  storage: ObjectStorage,
+  cleanup: ObjectCleanupTarget,
+): Promise<void> {
+  await callStorage(() => storage.sealObject({ objectKey: cleanup.objectKey }));
+  if (Date.parse(nowIso()) >= Date.parse(cleanup.deleteAfter)) {
+    await callStorage(() =>
+      storage.deleteObject({ objectKey: cleanup.objectKey }),
+    );
+  }
+}
+
+async function processCleanupClaims(
+  storage: ObjectStorage,
+  records: FileRecordStore,
+  claims: readonly ObjectCleanupClaim[],
+): Promise<{
+  readonly sealed: number;
+  readonly deferred: number;
+  readonly deleted: number;
+  readonly failed: number;
+}> {
+  let sealed = 0;
+  let deferred = 0;
+  let deleted = 0;
+  let failed = 0;
+  for (const claim of claims) {
+    try {
+      if (claim.sealedAt === undefined) {
+        await storage.sealObject({ objectKey: claim.objectKey });
+        sealed += 1;
+        const sealedAt = nowIso();
+        if (Date.parse(sealedAt) < Date.parse(claim.deleteAfter)) {
+          const didDefer = await records.deferObjectCleanup({
+            claimId: claim.claimId,
+            deferredAt: sealedAt,
+          });
+          if (didDefer) {
+            deferred += 1;
+          } else {
+            failed += 1;
+          }
+          continue;
+        }
+      }
+
+      await storage.deleteObject({ objectKey: claim.objectKey });
+      const completed = await records.completeObjectCleanup({
+        claimId: claim.claimId,
+        completedAt: nowIso(),
+      });
+      if (completed) {
+        deleted += 1;
+      } else {
+        failed += 1;
+      }
+    } catch {
+      failed += 1;
+    }
+  }
+  return { sealed, deferred, deleted, failed };
 }
 
 function terminalAttemptError(status: TerminalAttemptStatus): FilepackError {
@@ -544,6 +633,13 @@ function addSeconds(timestamp: IsoTimestamp, seconds: number): IsoTimestamp {
 
 function validatePositiveInteger(value: number): number {
   if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new FilepackError("INVALID_CONFIGURATION");
+  }
+  return value;
+}
+
+function validateNonNegativeInteger(value: number): number {
+  if (!Number.isSafeInteger(value) || value < 0) {
     throw new FilepackError("INVALID_CONFIGURATION");
   }
   return value;

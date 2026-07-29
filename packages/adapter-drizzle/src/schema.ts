@@ -102,6 +102,10 @@ export const filepackUploadAttempts = pgTable(
       mode: "string",
       withTimezone: true,
     }).notNull(),
+    deleteAfter: timestamp("delete_after", {
+      mode: "string",
+      withTimezone: true,
+    }).notNull(),
   },
   (table) => [
     foreignKey({
@@ -142,6 +146,14 @@ export const filepackObjectCleanup = pgTable(
       mode: "string",
       withTimezone: true,
     }),
+    deleteAfter: timestamp("delete_after", {
+      mode: "string",
+      withTimezone: true,
+    }).notNull(),
+    sealedAt: timestamp("sealed_at", {
+      mode: "string",
+      withTimezone: true,
+    }),
     createdAt: timestamp("created_at", {
       mode: "string",
       withTimezone: true,
@@ -157,6 +169,8 @@ export const filepackObjectCleanup = pgTable(
       sql`(${table.claimId} IS NULL) = (${table.leaseExpiresAt} IS NULL)`,
     ),
     index("filepack_object_cleanup_claim_idx").on(
+      table.sealedAt,
+      table.deleteAfter,
       table.leaseExpiresAt,
       table.createdAt,
       table.objectKey,

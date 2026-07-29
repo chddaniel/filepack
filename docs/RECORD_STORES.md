@@ -43,6 +43,10 @@ Filepack never creates tables during adapter startup. Apply `migrationSql` or
 the ordered `migrationStatements` through the host application's migration
 system before using the store.
 
+Hosts upgrading an existing M2 schema can apply `d028MigrationSql` or
+`d028MigrationStatements`. This additive migration stores attempt cleanup
+deadlines plus cleanup marker state.
+
 The fixed tables are:
 
 - `filepack_files`
@@ -56,8 +60,9 @@ rollback, retention, and migration deployment.
 
 Termination, expiry, and deletion enqueue durable cleanup in the same database
 transaction as the state change. Workers receive exclusive expiring leases.
-Only the current live claim can acknowledge deletion; abandoned leases can be
-reclaimed with a new claim ID.
+Workers first seal a zero-byte terminal marker, defer cleanup until
+`deleteAfter`, then delete it. Only the current live claim can defer or
+acknowledge cleanup; abandoned leases can be reclaimed with a new claim ID.
 
 Use `FILEPACK_POSTGRES_URL` when running the Drizzle package tests against a
 dedicated PostgreSQL database. PGlite covers the full shared contract locally;

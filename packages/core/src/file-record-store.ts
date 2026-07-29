@@ -4,6 +4,7 @@ import type {
   DeletedFileRecord,
   FileId,
   IsoTimestamp,
+  ObjectCleanupTarget,
   ObjectKey,
   PendingFileRecord,
   ReadyFileRecord,
@@ -11,20 +12,14 @@ import type {
   UploadAttemptId,
 } from "./domain.js";
 
-/** Leased durable work item for deleting an object that may exist. */
-export interface ObjectCleanupClaim {
+/** Leased durable work item for sealing or deleting one object key. */
+export interface ObjectCleanupClaim extends ObjectCleanupTarget {
   /** Opaque identifier for this specific lease generation. */
   readonly claimId: string;
-  /** Server-generated key of the object to delete. */
-  readonly objectKey: ObjectKey;
-  /** Lifecycle transition that enqueued cleanup. */
-  readonly reason:
-    | "upload_failed"
-    | "upload_aborted"
-    | "upload_expired"
-    | "file_deleted";
   /** Timestamp after which another worker may reclaim the job. */
   readonly leaseExpiresAt: IsoTimestamp;
+  /** Time when an earlier claim durably settled the marker, when present. */
+  readonly sealedAt?: IsoTimestamp;
 }
 
 /** Cursor page of ready records returned by a record store. */
@@ -76,6 +71,7 @@ export interface FileRecordStore {
     | {
         readonly state: "terminal";
         readonly status: TerminalAttemptStatus;
+        readonly cleanup: ObjectCleanupTarget;
       }
     | null
   >;
@@ -84,12 +80,13 @@ export interface FileRecordStore {
   terminateAttempt(input: {
     readonly attemptId: UploadAttemptId;
     readonly ownerId: string;
-    readonly status: "failed" | "aborted";
+    readonly status: TerminalAttemptStatus;
     readonly terminatedAt: IsoTimestamp;
   }): Promise<
     | {
         readonly state: "terminated";
         readonly status: TerminalAttemptStatus;
+        readonly cleanup: ObjectCleanupTarget;
       }
     | { readonly state: "completed"; readonly file: ReadyFileRecord }
     | null
@@ -111,13 +108,17 @@ export interface FileRecordStore {
   markReadyFileDeleted(input: {
     readonly fileId: FileId;
     readonly deletedAt: IsoTimestamp;
-  }): Promise<DeletedFileRecord | null>;
+  }): Promise<{
+    readonly file: DeletedFileRecord;
+    readonly cleanup: ObjectCleanupTarget;
+  } | null>;
 
-  /** Atomically expires active attempts and enqueues object cleanup. */
+  /** Atomically expires active attempts and leases their cleanup work. */
   claimExpiredAttempts(input: {
     readonly now: IsoTimestamp;
+    readonly leaseExpiresAt: IsoTimestamp;
     readonly limit: number;
-  }): Promise<number>;
+  }): Promise<readonly ObjectCleanupClaim[]>;
 
   /** Leases reclaimable object-cleanup jobs to one worker. */
   claimObjectCleanup(input: {
@@ -130,6 +131,12 @@ export interface FileRecordStore {
   completeObjectCleanup(input: {
     readonly claimId: string;
     readonly completedAt: IsoTimestamp;
+  }): Promise<boolean>;
+
+  /** Durably records a sealed marker and releases its matching live lease. */
+  deferObjectCleanup(input: {
+    readonly claimId: string;
+    readonly deferredAt: IsoTimestamp;
   }): Promise<boolean>;
 
   /** Traverses all ready records for trusted reconciliation. */

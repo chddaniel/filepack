@@ -1,8 +1,8 @@
 # Filepack testing strategy
 
-> Status: approved in D-015. M1 runner-neutral suites and M2 record-adapter
-> coverage are implemented through D-026; later integration layers remain
-> milestone work.
+> Status: approved in D-015. M1 runner-neutral suites, M2 record-adapter
+> coverage, and M3 storage coverage are implemented through D-028; later
+> integration layers remain milestone work.
 
 Every critical invariant needs fresh evidence:
 
@@ -13,6 +13,9 @@ Every critical invariant needs fresh evidence:
 - Local/memory integration: handler-proxied upload/download, capability
   redemption, verification, deletion, expiry, cleanup lease recovery, and
   reconciliation traversal.
+- Settlement recovery: late capability replay, terminal marker replacement,
+  delayed-stream publication races, seal/defer/delete failure recovery, and
+  generation-bound cleanup deferral.
 - Local transfer security: exact paths/header, active-only lookup, capability
   binding, content-type match, terminal rejection, and abort/expiry races.
 - Browser client: XHR progress, abort, completion retry, `412`, concurrency,
@@ -28,7 +31,15 @@ Every critical invariant needs fresh evidence:
 Default CI stays fast and self-contained. Real S3-compatible tests run in an
 isolated integration job and are never represented as mocked unit evidence.
 
+M3 runs the handler storage contract against local disk and the direct contract
+against a fast HTTP fixture. A separate pinned MinIO CI job executes real
+SigV4 PUT/GET/HEAD/delete requests, MIME-signature rejection, create-only
+`412`, trusted marker sealing, metadata inspection, and attachment disposition.
+Local runs enable it
+with `FILEPACK_S3_INTEGRATION=1` plus the documented endpoint credentials.
+
 M2 runs every record-store contract against memory and PGlite. A separate
 PostgreSQL CI job uses independent driver connections to prove row-lock and
 `SKIP LOCKED` behavior for lifecycle and cleanup workers. Local runs enable it
-with `FILEPACK_POSTGRES_URL`.
+with `FILEPACK_POSTGRES_URL`. PGlite also applies the additive D-028 migration
+to an M2-shaped schema and verifies linked and orphan cleanup backfills.

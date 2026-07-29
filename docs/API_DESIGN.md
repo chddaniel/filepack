@@ -1,6 +1,6 @@
 # Filepack API design
 
-> Status: M1 public TypeScript contract implemented through D-025. Exact
+> Status: public TypeScript contract implemented through D-028. Exact
 > declarations live in `API_REFERENCE.md`.
 
 ## Router declaration
@@ -91,8 +91,9 @@ must serialize them: upload uses
 Completion first performs an owner-scoped semantic attempt lookup. An active
 attempt supplies the generated object key and expected facts needed for storage
 inspection. A completed attempt supplies the same ready record for idempotent
-retry; terminal attempts remain terminal. The store still exposes no generic
-attempt CRUD.
+retry; terminal attempts remain terminal and include their durable cleanup
+target so trusted sealing can retry. The store still exposes no generic attempt
+CRUD.
 
 ## Browser client boundary
 

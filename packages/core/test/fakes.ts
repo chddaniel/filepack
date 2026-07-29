@@ -8,6 +8,7 @@ import type {
   FileRecordStore,
   IsoTimestamp,
   ObjectCleanupClaim,
+  ObjectCleanupTarget,
   ObjectKey,
   ObjectStorage,
   PendingFileRecord,
@@ -43,6 +44,7 @@ interface DownloadCapability {
 export class FakeObjectStorage implements ObjectStorage {
   readonly objects = new Map<ObjectKey, StoredObject>();
   readonly deletedObjectKeys: ObjectKey[] = [];
+  readonly sealedObjectKeys: ObjectKey[] = [];
   readonly preparedDownloads: Array<{
     readonly objectKey: ObjectKey;
     readonly contentDisposition: string;
@@ -52,6 +54,7 @@ export class FakeObjectStorage implements ObjectStorage {
   downloadKind: "direct" | "handler" = "handler";
   failPrepareUpload = false;
   failDelete = false;
+  failSeal = false;
 
   private readonly uploads = new Map<string, UploadCapability>();
   private readonly downloads = new Map<string, DownloadCapability>();
@@ -170,6 +173,17 @@ export class FakeObjectStorage implements ObjectStorage {
     this.objects.delete(input.objectKey);
   }
 
+  async sealObject(input: { readonly objectKey: ObjectKey }): Promise<void> {
+    if (this.failSeal) {
+      throw new Error("seal failed");
+    }
+    this.sealedObjectKeys.push(input.objectKey);
+    this.objects.set(input.objectKey, {
+      bytes: new Uint8Array(),
+      contentType: "application/x-filepack-sealed",
+    });
+  }
+
   seedObject(
     objectKey: ObjectKey,
     bytes: Uint8Array,
@@ -237,8 +251,10 @@ interface StoredAttempt {
 interface CleanupJob {
   readonly objectKey: ObjectKey;
   readonly reason: ObjectCleanupClaim["reason"];
+  readonly deleteAfter: IsoTimestamp;
   claimId?: string;
   leaseExpiresAt?: IsoTimestamp;
+  sealedAt?: IsoTimestamp;
 }
 
 /** Deterministic private FileRecordStore implementation used by M1 contract tests. */
@@ -246,6 +262,7 @@ export class FakeFileRecordStore implements FileRecordStore {
   readonly records = new Map<FileId, FileRecord>();
   readonly attempts = new Map<UploadAttemptId, StoredAttempt>();
   readonly cleanupJobs: CleanupJob[] = [];
+  failDefer = false;
   private claimSequence = 0;
 
   async createPending(input: {
@@ -285,7 +302,11 @@ export class FakeFileRecordStore implements FileRecordStore {
       }
       return { state: "completed", file };
     }
-    return { state: "terminal", status: stored.status };
+    return {
+      state: "terminal",
+      status: stored.status,
+      cleanup: cleanupTarget(stored.attempt, stored.status),
+    };
   }
 
   async getActiveAttemptForTransfer(input: {
@@ -306,7 +327,11 @@ export class FakeFileRecordStore implements FileRecordStore {
     readonly completedAt: IsoTimestamp;
   }): Promise<
     | { readonly state: "completed"; readonly file: ReadyFileRecord }
-    | { readonly state: "terminal"; readonly status: TerminalAttemptStatus }
+    | {
+        readonly state: "terminal";
+        readonly status: TerminalAttemptStatus;
+        readonly cleanup: ObjectCleanupTarget;
+      }
     | null
   > {
     const stored = this.attempts.get(input.attemptId);
@@ -321,11 +346,19 @@ export class FakeFileRecordStore implements FileRecordStore {
       return { state: "completed", file: existing };
     }
     if (stored.status !== "active") {
-      return { state: "terminal", status: stored.status };
+      return {
+        state: "terminal",
+        status: stored.status,
+        cleanup: cleanupTarget(stored.attempt, stored.status),
+      };
     }
     if (Date.parse(stored.attempt.expiresAt) <= Date.parse(input.completedAt)) {
       this.terminateActive(stored, "expired", input.completedAt);
-      return { state: "terminal", status: "expired" };
+      return {
+        state: "terminal",
+        status: "expired",
+        cleanup: cleanupTarget(stored.attempt, "expired"),
+      };
     }
     if (stored.attempt.objectKey !== input.object.objectKey) {
       throw new Error("object key mismatch");
@@ -357,10 +390,14 @@ export class FakeFileRecordStore implements FileRecordStore {
   async terminateAttempt(input: {
     readonly attemptId: UploadAttemptId;
     readonly ownerId: string;
-    readonly status: "failed" | "aborted";
+    readonly status: TerminalAttemptStatus;
     readonly terminatedAt: IsoTimestamp;
   }): Promise<
-    | { readonly state: "terminated"; readonly status: TerminalAttemptStatus }
+    | {
+        readonly state: "terminated";
+        readonly status: TerminalAttemptStatus;
+        readonly cleanup: ObjectCleanupTarget;
+      }
     | { readonly state: "completed"; readonly file: ReadyFileRecord }
     | null
   > {
@@ -376,11 +413,19 @@ export class FakeFileRecordStore implements FileRecordStore {
       return { state: "completed", file };
     }
     if (stored.status !== "active") {
-      return { state: "terminated", status: stored.status };
+      return {
+        state: "terminated",
+        status: stored.status,
+        cleanup: cleanupTarget(stored.attempt, stored.status),
+      };
     }
 
     this.terminateActive(stored, input.status, input.terminatedAt);
-    return { state: "terminated", status: input.status };
+    return {
+      state: "terminated",
+      status: input.status,
+      cleanup: cleanupTarget(stored.attempt, input.status),
+    };
   }
 
   async getReadyFile(input: {
@@ -408,9 +453,25 @@ export class FakeFileRecordStore implements FileRecordStore {
   async markReadyFileDeleted(input: {
     readonly fileId: FileId;
     readonly deletedAt: IsoTimestamp;
-  }): Promise<DeletedFileRecord | null> {
+  }): Promise<{
+    readonly file: DeletedFileRecord;
+    readonly cleanup: ObjectCleanupTarget;
+  } | null> {
     const file = this.records.get(input.fileId);
-    if (file === undefined || file.status === "deleted") {
+    if (file?.status === "deleted") {
+      const attempt = this.attemptForFile(file.id);
+      const cleanup = deletedCleanup(
+        file.objectKey,
+        attempt.attempt.deleteAfter,
+      );
+      this.enqueueCleanup(
+        cleanup.objectKey,
+        cleanup.reason,
+        cleanup.deleteAfter,
+      );
+      return { file, cleanup };
+    }
+    if (file === undefined) {
       return null;
     }
     if (file.status !== "ready") {
@@ -423,17 +484,26 @@ export class FakeFileRecordStore implements FileRecordStore {
       deletedAt: input.deletedAt,
     };
     this.records.set(file.id, deleted);
-    this.enqueueCleanup(file.objectKey, "file_deleted");
-    return deleted;
+    const attempt = this.attemptForFile(file.id);
+    this.enqueueCleanup(
+      file.objectKey,
+      "file_deleted",
+      attempt.attempt.deleteAfter,
+    );
+    return {
+      file: deleted,
+      cleanup: deletedCleanup(file.objectKey, attempt.attempt.deleteAfter),
+    };
   }
 
   async claimExpiredAttempts(input: {
     readonly now: IsoTimestamp;
+    readonly leaseExpiresAt: IsoTimestamp;
     readonly limit: number;
-  }): Promise<number> {
-    let expired = 0;
+  }): Promise<readonly ObjectCleanupClaim[]> {
+    const claims: ObjectCleanupClaim[] = [];
     for (const stored of this.attempts.values()) {
-      if (expired >= input.limit) {
+      if (claims.length >= input.limit) {
         break;
       }
       if (
@@ -441,10 +511,16 @@ export class FakeFileRecordStore implements FileRecordStore {
         Date.parse(stored.attempt.expiresAt) <= Date.parse(input.now)
       ) {
         this.terminateActive(stored, "expired", input.now);
-        expired += 1;
+        const job = this.cleanupJobs.find(
+          ({ objectKey }) => objectKey === stored.attempt.objectKey,
+        );
+        if (job === undefined) {
+          throw new Error("expired attempt without cleanup job");
+        }
+        claims.push(this.claimJob(job, input.leaseExpiresAt));
       }
     }
-    return expired;
+    return claims;
   }
 
   async claimObjectCleanup(input: {
@@ -464,15 +540,13 @@ export class FakeFileRecordStore implements FileRecordStore {
       ) {
         continue;
       }
-      this.claimSequence += 1;
-      job.claimId = `claim-${this.claimSequence}`;
-      job.leaseExpiresAt = input.leaseExpiresAt;
-      claims.push({
-        claimId: job.claimId,
-        objectKey: job.objectKey,
-        reason: job.reason,
-        leaseExpiresAt: input.leaseExpiresAt,
-      });
+      if (
+        job.sealedAt !== undefined &&
+        Date.parse(job.deleteAfter) > Date.parse(input.now)
+      ) {
+        continue;
+      }
+      claims.push(this.claimJob(job, input.leaseExpiresAt));
     }
     return claims;
   }
@@ -485,12 +559,36 @@ export class FakeFileRecordStore implements FileRecordStore {
       (job) =>
         job.claimId === input.claimId &&
         job.leaseExpiresAt !== undefined &&
-        Date.parse(job.leaseExpiresAt) > Date.parse(input.completedAt),
+        Date.parse(job.leaseExpiresAt) > Date.parse(input.completedAt) &&
+        Date.parse(job.deleteAfter) <= Date.parse(input.completedAt),
     );
     if (index < 0) {
       return false;
     }
     this.cleanupJobs.splice(index, 1);
+    return true;
+  }
+
+  async deferObjectCleanup(input: {
+    readonly claimId: string;
+    readonly deferredAt: IsoTimestamp;
+  }): Promise<boolean> {
+    if (this.failDefer) {
+      throw new Error("defer failed");
+    }
+    const job = this.cleanupJobs.find(
+      (candidate) =>
+        candidate.claimId === input.claimId &&
+        candidate.leaseExpiresAt !== undefined &&
+        Date.parse(candidate.leaseExpiresAt) > Date.parse(input.deferredAt) &&
+        Date.parse(candidate.deleteAfter) > Date.parse(input.deferredAt),
+    );
+    if (job === undefined) {
+      return false;
+    }
+    job.sealedAt = input.deferredAt;
+    delete job.claimId;
+    delete job.leaseExpiresAt;
     return true;
   }
 
@@ -523,24 +621,69 @@ export class FakeFileRecordStore implements FileRecordStore {
       terminatedAt,
     });
     stored.status = status;
-    this.enqueueCleanup(
-      stored.attempt.objectKey,
-      status === "aborted"
-        ? "upload_aborted"
-        : status === "expired"
-          ? "upload_expired"
-          : "upload_failed",
+    const cleanup = cleanupTarget(stored.attempt, status);
+    this.enqueueCleanup(cleanup.objectKey, cleanup.reason, cleanup.deleteAfter);
+  }
+
+  private attemptForFile(fileId: FileId): StoredAttempt {
+    const stored = [...this.attempts.values()].find(
+      ({ attempt }) => attempt.fileId === fileId,
     );
+    if (stored === undefined) {
+      throw new Error("file without upload attempt");
+    }
+    return stored;
+  }
+
+  private claimJob(
+    job: CleanupJob,
+    leaseExpiresAt: IsoTimestamp,
+  ): ObjectCleanupClaim {
+    this.claimSequence += 1;
+    job.claimId = `claim-${this.claimSequence}`;
+    job.leaseExpiresAt = leaseExpiresAt;
+    return {
+      claimId: job.claimId,
+      objectKey: job.objectKey,
+      reason: job.reason,
+      deleteAfter: job.deleteAfter,
+      leaseExpiresAt,
+      ...(job.sealedAt === undefined ? {} : { sealedAt: job.sealedAt }),
+    };
   }
 
   private enqueueCleanup(
     objectKey: ObjectKey,
     reason: ObjectCleanupClaim["reason"],
+    deleteAfter: IsoTimestamp,
   ): void {
     if (!this.cleanupJobs.some((job) => job.objectKey === objectKey)) {
-      this.cleanupJobs.push({ objectKey, reason });
+      this.cleanupJobs.push({ objectKey, reason, deleteAfter });
     }
   }
+}
+
+function cleanupTarget(
+  attempt: ActiveUploadAttempt,
+  status: TerminalAttemptStatus,
+): ObjectCleanupTarget {
+  return {
+    objectKey: attempt.objectKey,
+    reason:
+      status === "aborted"
+        ? "upload_aborted"
+        : status === "expired"
+          ? "upload_expired"
+          : "upload_failed",
+    deleteAfter: attempt.deleteAfter,
+  };
+}
+
+function deletedCleanup(
+  objectKey: ObjectKey,
+  deleteAfter: IsoTimestamp,
+): ObjectCleanupTarget {
+  return { objectKey, reason: "file_deleted", deleteAfter };
 }
 
 function pageReadyFiles(

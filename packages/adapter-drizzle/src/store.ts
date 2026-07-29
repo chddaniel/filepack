@@ -6,6 +6,7 @@ import type {
   FileRecordStore,
   IsoTimestamp,
   ObjectCleanupClaim,
+  ObjectCleanupTarget,
   ObjectKey,
   PendingFileRecord,
   ReadyFilePage,
@@ -81,6 +82,7 @@ class DrizzleAdapter<
         expectedSize: input.attempt.expectedSize,
         createdAt: input.attempt.createdAt,
         expiresAt: input.attempt.expiresAt,
+        deleteAfter: input.attempt.deleteAfter,
       });
     });
   }
@@ -107,7 +109,11 @@ class DrizzleAdapter<
         file: await this.requireReadyFile(attempt.fileId),
       };
     }
-    return { state: "terminal", status: attempt.status };
+    return {
+      state: "terminal",
+      status: attempt.status,
+      cleanup: cleanupTarget(attempt, attempt.status),
+    };
   }
 
   async getActiveAttemptForTransfer(input: {
@@ -133,7 +139,11 @@ class DrizzleAdapter<
     readonly completedAt: IsoTimestamp;
   }): Promise<
     | { readonly state: "completed"; readonly file: ReadyFileRecord }
-    | { readonly state: "terminal"; readonly status: TerminalAttemptStatus }
+    | {
+        readonly state: "terminal";
+        readonly status: TerminalAttemptStatus;
+        readonly cleanup: ObjectCleanupTarget;
+      }
     | null
   > {
     return this.db.transaction(async (tx) => {
@@ -153,7 +163,11 @@ class DrizzleAdapter<
         };
       }
       if (attempt.status !== "active") {
-        return { state: "terminal" as const, status: attempt.status };
+        return {
+          state: "terminal" as const,
+          status: attempt.status,
+          cleanup: cleanupTarget(attempt, attempt.status),
+        };
       }
       if (
         Date.parse(toIso(attempt.expiresAt)) <= Date.parse(input.completedAt)
@@ -165,7 +179,11 @@ class DrizzleAdapter<
           input.completedAt,
           "upload_expired",
         );
-        return { state: "terminal" as const, status: "expired" as const };
+        return {
+          state: "terminal" as const,
+          status: "expired" as const,
+          cleanup: cleanupTarget(attempt, "expired"),
+        };
       }
       if (!objectMatchesAttempt(attempt, input.object)) {
         throw new Error("Verified object does not match the active attempt.");
@@ -202,10 +220,14 @@ class DrizzleAdapter<
   async terminateAttempt(input: {
     readonly attemptId: UploadAttemptId;
     readonly ownerId: string;
-    readonly status: "failed" | "aborted";
+    readonly status: TerminalAttemptStatus;
     readonly terminatedAt: IsoTimestamp;
   }): Promise<
-    | { readonly state: "terminated"; readonly status: TerminalAttemptStatus }
+    | {
+        readonly state: "terminated";
+        readonly status: TerminalAttemptStatus;
+        readonly cleanup: ObjectCleanupTarget;
+      }
     | { readonly state: "completed"; readonly file: ReadyFileRecord }
     | null
   > {
@@ -226,16 +248,24 @@ class DrizzleAdapter<
         };
       }
       if (attempt.status !== "active") {
-        return { state: "terminated" as const, status: attempt.status };
+        return {
+          state: "terminated" as const,
+          status: attempt.status,
+          cleanup: cleanupTarget(attempt, attempt.status),
+        };
       }
       await terminateActive(
         tx,
         attempt,
         input.status,
         input.terminatedAt,
-        input.status === "aborted" ? "upload_aborted" : "upload_failed",
+        cleanupReason(input.status),
       );
-      return { state: "terminated" as const, status: input.status };
+      return {
+        state: "terminated" as const,
+        status: input.status,
+        cleanup: cleanupTarget(attempt, input.status),
+      };
     });
   }
 
@@ -281,7 +311,10 @@ class DrizzleAdapter<
   async markReadyFileDeleted(input: {
     readonly fileId: FileId;
     readonly deletedAt: IsoTimestamp;
-  }): Promise<DeletedFileRecord | null> {
+  }): Promise<{
+    readonly file: DeletedFileRecord;
+    readonly cleanup: ObjectCleanupTarget;
+  } | null> {
     return this.db.transaction(async (tx) => {
       const [existing] = await tx
         .select()
@@ -289,8 +322,31 @@ class DrizzleAdapter<
         .where(eq(filepackFiles.id, input.fileId))
         .limit(1)
         .for("update");
-      if (existing?.status !== "ready") {
+      if (existing?.status !== "ready" && existing?.status !== "deleted") {
         return null;
+      }
+      const [attempt] = await tx
+        .select({ deleteAfter: filepackUploadAttempts.deleteAfter })
+        .from(filepackUploadAttempts)
+        .where(eq(filepackUploadAttempts.fileId, existing.id))
+        .limit(1);
+      if (attempt === undefined) {
+        throw new Error("Deletable file has no upload attempt.");
+      }
+      const deleteAfter = toIso(attempt.deleteAfter);
+      if (existing.status === "deleted") {
+        const file = toDeletedFile(existing);
+        await enqueueCleanup(
+          tx,
+          file.objectKey,
+          "file_deleted",
+          deleteAfter,
+          input.deletedAt,
+        );
+        return {
+          file,
+          cleanup: deletedCleanup(file.objectKey, deleteAfter),
+        };
       }
       const [deleted] = await tx
         .update(filepackFiles)
@@ -308,17 +364,24 @@ class DrizzleAdapter<
         tx,
         existing.objectKey,
         "file_deleted",
+        deleteAfter,
         input.deletedAt,
       );
-      return toDeletedFile(deleted);
+      const file = toDeletedFile(deleted);
+      return {
+        file,
+        cleanup: deletedCleanup(file.objectKey, deleteAfter),
+      };
     });
   }
 
   async claimExpiredAttempts(input: {
     readonly now: IsoTimestamp;
+    readonly leaseExpiresAt: IsoTimestamp;
     readonly limit: number;
-  }): Promise<number> {
+  }): Promise<readonly ObjectCleanupClaim[]> {
     validateLimit(input.limit);
+    validateLease(input.now, input.leaseExpiresAt);
     return this.db.transaction(async (tx) => {
       const attempts = await tx
         .select()
@@ -344,7 +407,20 @@ class DrizzleAdapter<
           "upload_expired",
         );
       }
-      return attempts.length;
+      const claims: ObjectCleanupClaim[] = [];
+      for (const attempt of attempts) {
+        const claimId = crypto.randomUUID();
+        const [job] = await tx
+          .update(filepackObjectCleanup)
+          .set({ claimId, leaseExpiresAt: input.leaseExpiresAt })
+          .where(eq(filepackObjectCleanup.objectKey, attempt.objectKey))
+          .returning();
+        if (job === undefined) {
+          throw new Error("Expired attempt has no cleanup job.");
+        }
+        claims.push(toCleanupClaim(job, claimId, input.leaseExpiresAt));
+      }
+      return claims;
     });
   }
 
@@ -354,17 +430,21 @@ class DrizzleAdapter<
     readonly limit: number;
   }): Promise<readonly ObjectCleanupClaim[]> {
     validateLimit(input.limit);
-    if (Date.parse(input.leaseExpiresAt) <= Date.parse(input.now)) {
-      throw new Error("Cleanup lease must expire after claim time.");
-    }
+    validateLease(input.now, input.leaseExpiresAt);
     return this.db.transaction(async (tx) => {
       const jobs = await tx
         .select()
         .from(filepackObjectCleanup)
         .where(
-          or(
-            isNull(filepackObjectCleanup.leaseExpiresAt),
-            lte(filepackObjectCleanup.leaseExpiresAt, input.now),
+          and(
+            or(
+              isNull(filepackObjectCleanup.leaseExpiresAt),
+              lte(filepackObjectCleanup.leaseExpiresAt, input.now),
+            ),
+            or(
+              isNull(filepackObjectCleanup.sealedAt),
+              lte(filepackObjectCleanup.deleteAfter, input.now),
+            ),
           ),
         )
         .orderBy(
@@ -380,12 +460,7 @@ class DrizzleAdapter<
           .update(filepackObjectCleanup)
           .set({ claimId, leaseExpiresAt: input.leaseExpiresAt })
           .where(eq(filepackObjectCleanup.objectKey, job.objectKey));
-        claims.push({
-          claimId,
-          objectKey: job.objectKey,
-          reason: job.reason,
-          leaseExpiresAt: input.leaseExpiresAt,
-        });
+        claims.push(toCleanupClaim(job, claimId, input.leaseExpiresAt));
       }
       return claims;
     });
@@ -401,10 +476,33 @@ class DrizzleAdapter<
         and(
           eq(filepackObjectCleanup.claimId, input.claimId),
           gt(filepackObjectCleanup.leaseExpiresAt, input.completedAt),
+          lte(filepackObjectCleanup.deleteAfter, input.completedAt),
         ),
       )
       .returning({ objectKey: filepackObjectCleanup.objectKey });
     return deleted.length === 1;
+  }
+
+  async deferObjectCleanup(input: {
+    readonly claimId: string;
+    readonly deferredAt: IsoTimestamp;
+  }): Promise<boolean> {
+    const deferred = await this.db
+      .update(filepackObjectCleanup)
+      .set({
+        claimId: null,
+        leaseExpiresAt: null,
+        sealedAt: input.deferredAt,
+      })
+      .where(
+        and(
+          eq(filepackObjectCleanup.claimId, input.claimId),
+          gt(filepackObjectCleanup.leaseExpiresAt, input.deferredAt),
+          gt(filepackObjectCleanup.deleteAfter, input.deferredAt),
+        ),
+      )
+      .returning({ objectKey: filepackObjectCleanup.objectKey });
+    return deferred.length === 1;
   }
 
   async listReadyFilesForReconciliation(input: {
@@ -483,13 +581,20 @@ async function terminateActive<TQueryResult extends PgQueryResultHKT>(
     .update(filepackUploadAttempts)
     .set({ status })
     .where(eq(filepackUploadAttempts.id, attempt.id));
-  await enqueueCleanup(tx, attempt.objectKey, reason, terminatedAt);
+  await enqueueCleanup(
+    tx,
+    attempt.objectKey,
+    reason,
+    toIso(attempt.deleteAfter),
+    terminatedAt,
+  );
 }
 
 async function enqueueCleanup<TQueryResult extends PgQueryResultHKT>(
   tx: DrizzlePgTransaction<TQueryResult>,
   objectKey: ObjectKey | null,
   reason: CleanupReason,
+  deleteAfter: IsoTimestamp,
   createdAt: IsoTimestamp,
 ): Promise<void> {
   if (objectKey === null) {
@@ -497,7 +602,7 @@ async function enqueueCleanup<TQueryResult extends PgQueryResultHKT>(
   }
   await tx
     .insert(filepackObjectCleanup)
-    .values({ objectKey, reason, createdAt })
+    .values({ objectKey, reason, deleteAfter, createdAt })
     .onConflictDoNothing({ target: filepackObjectCleanup.objectKey });
 }
 
@@ -530,6 +635,7 @@ function toActiveAttempt(row: AttemptRow): ActiveUploadAttempt {
     expectedSize: row.expectedSize,
     createdAt: toIso(row.createdAt),
     expiresAt: toIso(row.expiresAt),
+    deleteAfter: toIso(row.deleteAfter),
   };
 }
 
@@ -656,6 +762,58 @@ function objectMatchesAttempt(
     attempt.expectedContentType === object.contentType &&
     attempt.expectedSize === object.size
   );
+}
+
+function cleanupTarget(
+  attempt: AttemptRow,
+  status: TerminalAttemptStatus,
+): ObjectCleanupTarget {
+  return {
+    objectKey: attempt.objectKey,
+    reason:
+      status === "aborted"
+        ? "upload_aborted"
+        : status === "expired"
+          ? "upload_expired"
+          : "upload_failed",
+    deleteAfter: toIso(attempt.deleteAfter),
+  };
+}
+
+function deletedCleanup(
+  objectKey: ObjectKey,
+  deleteAfter: IsoTimestamp,
+): ObjectCleanupTarget {
+  return { objectKey, reason: "file_deleted", deleteAfter };
+}
+
+function cleanupReason(status: TerminalAttemptStatus): CleanupReason {
+  return status === "aborted"
+    ? "upload_aborted"
+    : status === "expired"
+      ? "upload_expired"
+      : "upload_failed";
+}
+
+function toCleanupClaim(
+  row: typeof filepackObjectCleanup.$inferSelect,
+  claimId: string,
+  leaseExpiresAt: IsoTimestamp,
+): ObjectCleanupClaim {
+  return {
+    claimId,
+    objectKey: row.objectKey,
+    reason: row.reason,
+    deleteAfter: toIso(row.deleteAfter),
+    leaseExpiresAt,
+    ...(row.sealedAt === null ? {} : { sealedAt: toIso(row.sealedAt) }),
+  };
+}
+
+function validateLease(now: IsoTimestamp, leaseExpiresAt: IsoTimestamp): void {
+  if (Date.parse(leaseExpiresAt) <= Date.parse(now)) {
+    throw new Error("Cleanup lease must expire after claim time.");
+  }
 }
 
 function toIso(value: string): IsoTimestamp {

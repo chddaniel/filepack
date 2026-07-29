@@ -1,7 +1,7 @@
 # Filepack adapter contracts
 
-> Status: record adapters implemented through D-026. Storage adapters remain
-> pending. Exact TypeScript shapes live in `API_REFERENCE.md`.
+> Status: record and storage adapters are implemented through D-028. Exact
+> TypeScript shapes live in `API_REFERENCE.md`.
 
 ## ObjectStorage
 
@@ -14,7 +14,8 @@
 | `inspectObject`   | Return provider-observed object facts                        | Never trusts client size/type; absent object is distinguishable                            |
 | `prepareDownload` | Create private attachment download target                    | Returns direct target or temporary handler capability; never public or inline              |
 | `openDownload`    | Redeem one handler download capability into a Web stream     | Capability chooses the object and enforces expiry; callers cannot request arbitrary keys   |
-| `deleteObject`    | Remove an object                                             | Repeating delete succeeds when object is already absent                                    |
+| `sealObject`      | Replace or create a trusted zero-byte terminal marker        | Same exact key; idempotent; blocks late create-only PUTs                                   |
+| `deleteObject`    | Remove a settled marker or object                            | Repeating delete succeeds when object is already absent                                    |
 
 The internal result of `prepareUpload` distinguishes direct and handler-proxy
 delivery so Filepack can dispatch correctly. Browser responses always expose
@@ -29,11 +30,32 @@ Direct download targets contain no required request headers. S3-compatible
 adapters encode attachment response disposition into the signed URL so the
 safe outward `{ url, expiresAt }` result loses no required request data.
 
+## Implemented storage adapters
+
+`@filepack/storage-local` exposes `localAdapter({ directory })`. The directory
+must be absolute. Object keys are hashed into fixed filenames; one atomic file
+contains trusted metadata and bytes. Upload and download capabilities are
+opaque, expiring, and process-local. The adapter is for one development process
+only.
+
+`@filepack/storage-s3` exposes `s3Adapter({ client, bucket })` and
+`r2Adapter({ accountId, bucket, credentials })`. The R2 factory configures its
+default-jurisdiction S3 API endpoint and region `auto`, then delegates to the
+same S3-compatible engine. Other R2 jurisdictions use `s3Adapter` with a
+host-configured endpoint. Direct PUT targets sign the content type and
+create-only condition. Direct GET targets sign attachment disposition.
+Handler transfer methods do not expose arbitrary S3 reads or writes.
+
+Both packages convert provider or filesystem failures to stable Filepack
+errors. `inspectObject` returns `null` only for an absent object. See
+[`OBJECT_STORAGE.md`](./OBJECT_STORAGE.md) for setup.
+
 ## Required adapter tests
 
 Every adapter must prove create-only writes, metadata inspection, attachment
-download behavior, idempotent deletion, expiry handling, and no credential
-leak in browser target data. Handler-download adapters must also prove
+download behavior, idempotent sealing and deletion, late-target replay
+rejection, expiry handling, and no credential leak in browser target data.
+Handler-download adapters must also prove
 capability/object binding, expiry, single-purpose redemption, and no arbitrary
 key access. S3-compatible tests must exercise AWS-compatible semantics; local
 tests must exercise handler-proxied bytes.
@@ -53,21 +75,27 @@ patching. It provides semantic operations:
 | `terminateAttempt`                | Fail, abort, or expire active attempt               | Terminal transition cannot be revived                                                                 |
 | `getReadyFile`                    | Retrieve one ready record                           | Never returns pending/terminal records as files                                                       |
 | `listReadyFilesByOwner`           | Keyset-paginate a user's ready files                | Owner-scoped; cursor opaque; no broad listing policy                                                  |
-| `markReadyFileDeleted`            | Revoke a ready file                                 | Atomically changes `ready` to `deleted`; repeat is safe                                               |
+| `markReadyFileDeleted`            | Revoke a ready file and return its cleanup target   | Atomically changes `ready` to `deleted`; repeat re-enqueues missing cleanup work                      |
 | `claimExpiredAttempts`            | Claim stale active attempts for cleanup             | Concurrent workers cannot clean same attempt twice                                                    |
-| `claimObjectCleanup`              | Lease pending physical deletion work                | Failed or abandoned leases become reclaimable; concurrent workers cannot hold the same live claim     |
-| `completeObjectCleanup`           | Acknowledge successful idempotent physical deletion | Only the matching live claim completes cleanup                                                        |
+| `claimObjectCleanup`              | Lease pending seal or final-delete work             | Sealed jobs remain unavailable before `deleteAfter`; one live claim per key                           |
+| `deferObjectCleanup`              | Persist successful settlement and release its lease | Only the matching live generation may defer; stale claims cannot mutate work                          |
+| `completeObjectCleanup`           | Acknowledge successful final marker deletion        | Matching live claim and `deleteAfter` are both required                                               |
 | `listReadyFilesForReconciliation` | Traverse ready records for trusted maintenance      | Opaque cursor; never exposed through user listing or handler APIs                                     |
 
 Adapters provide atomicity within these semantic calls. They do not expose a
 generic transaction callback to core. `markReadyFileDeleted` happens before
-physical object deletion, so a storage-delete failure cannot leave a downloadable
-record; reconciliation retries object cleanup.
+object sealing, so a storage failure cannot restore a downloadable record;
+reconciliation retries object cleanup.
 
 `terminateAttempt`, `claimExpiredAttempts`, and `markReadyFileDeleted`
-atomically enqueue object cleanup when an object may exist. Cleanup workers
-lease that durable work, call idempotent `deleteObject`, then acknowledge the
-claim. Lease expiry recovers worker crashes.
+atomically enqueue object cleanup with the attempt-derived `deleteAfter` when
+an object may exist. Cleanup workers lease that work, call idempotent
+`sealObject`, and durably defer before settlement. At or after `deleteAfter`,
+they call `deleteObject` and acknowledge the claim. Lease expiry recovers
+worker crashes.
+
+Deletion returns its persisted cleanup target with the tombstone. Core must use
+that target instead of recomputing settlement from current configuration.
 
 `listReadyFilesForReconciliation` is server-maintenance-only. It does not
 broaden owner-scoped application listing and must never be routed to a browser.

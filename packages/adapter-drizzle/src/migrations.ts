@@ -40,6 +40,7 @@ export const migrationStatements = [
     "expected_size" bigint NOT NULL,
     "created_at" timestamp with time zone NOT NULL,
     "expires_at" timestamp with time zone NOT NULL,
+    "delete_after" timestamp with time zone NOT NULL,
     CONSTRAINT "filepack_upload_attempts_file_fk" FOREIGN KEY ("file_id") REFERENCES "filepack_files"("id") ON DELETE CASCADE,
     CONSTRAINT "filepack_upload_attempts_status_check" CHECK ("status" IN ('active', 'completed', 'failed', 'aborted', 'expired')),
     CONSTRAINT "filepack_upload_attempts_expected_size_check" CHECK ("expected_size" >= 0)
@@ -52,12 +53,32 @@ export const migrationStatements = [
     "reason" text NOT NULL,
     "claim_id" text UNIQUE,
     "lease_expires_at" timestamp with time zone,
+    "delete_after" timestamp with time zone NOT NULL,
+    "sealed_at" timestamp with time zone,
     "created_at" timestamp with time zone NOT NULL,
     CONSTRAINT "filepack_object_cleanup_reason_check" CHECK ("reason" IN ('upload_failed', 'upload_aborted', 'upload_expired', 'file_deleted')),
     CONSTRAINT "filepack_object_cleanup_lease_check" CHECK (("claim_id" IS NULL) = ("lease_expires_at" IS NULL))
   )`,
-  `CREATE INDEX IF NOT EXISTS "filepack_object_cleanup_claim_idx" ON "filepack_object_cleanup" USING btree ("lease_expires_at", "created_at", "object_key")`,
+  `ALTER TABLE "filepack_upload_attempts" ADD COLUMN IF NOT EXISTS "delete_after" timestamp with time zone`,
+  `UPDATE "filepack_upload_attempts" SET "delete_after" = "expires_at" + interval '7 days' WHERE "delete_after" IS NULL`,
+  `ALTER TABLE "filepack_upload_attempts" ALTER COLUMN "delete_after" SET NOT NULL`,
+  `ALTER TABLE "filepack_object_cleanup" ADD COLUMN IF NOT EXISTS "delete_after" timestamp with time zone`,
+  `ALTER TABLE "filepack_object_cleanup" ADD COLUMN IF NOT EXISTS "sealed_at" timestamp with time zone`,
+  `UPDATE "filepack_object_cleanup" AS cleanup
+    SET "delete_after" = COALESCE(attempts."delete_after", cleanup."created_at" + interval '7 days')
+    FROM "filepack_upload_attempts" AS attempts
+    WHERE cleanup."object_key" = attempts."object_key" AND cleanup."delete_after" IS NULL`,
+  `UPDATE "filepack_object_cleanup" SET "delete_after" = "created_at" + interval '7 days' WHERE "delete_after" IS NULL`,
+  `ALTER TABLE "filepack_object_cleanup" ALTER COLUMN "delete_after" SET NOT NULL`,
+  `DROP INDEX IF EXISTS "filepack_object_cleanup_claim_idx"`,
+  `CREATE INDEX IF NOT EXISTS "filepack_object_cleanup_claim_idx" ON "filepack_object_cleanup" USING btree ("sealed_at", "delete_after", "lease_expires_at", "created_at", "object_key")`,
 ] as const;
+
+/** Additive D-028 migration for hosts upgrading an existing M2 schema. */
+export const d028MigrationStatements = migrationStatements.slice(-10);
+
+/** Additive D-028 PostgreSQL migration text. */
+export const d028MigrationSql = `${d028MigrationStatements.join(";\n\n")};\n`;
 
 /** Reference PostgreSQL migration text; hosts remain responsible for applying it. */
 export const migrationSql = `${migrationStatements.join(";\n\n")};\n`;

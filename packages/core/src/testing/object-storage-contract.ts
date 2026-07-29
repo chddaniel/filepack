@@ -81,10 +81,68 @@ export function objectStorageContract(
   return [
     createTransferCase(options),
     createOnlyAndDeleteCase(options),
+    sealCase(options),
     ...(options.delivery === "handler"
       ? handlerCases(options)
       : directCases(options)),
   ];
+}
+
+function sealCase(options: ObjectStorageContractOptions): AdapterContractCase {
+  return {
+    name: `${options.delivery} seal blocks late upload replay until final deletion`,
+    async run() {
+      const storage = options.createStorage();
+      const replacedKey = "objects/seal-replace";
+      const original = await storage.prepareUpload({
+        objectKey: replacedKey,
+        contentType: "text/plain",
+        expiresAt: futureExpiry(),
+      });
+      await executeUpload(
+        options,
+        storage,
+        original,
+        "text/plain",
+        streamBytes(new Uint8Array([9, 8, 7])),
+      );
+      await storage.sealObject({ objectKey: replacedKey });
+      assertContract(
+        (await storage.inspectObject({ objectKey: replacedKey }))?.size === 0,
+        "sealObject must replace existing bytes with a zero-byte marker",
+      );
+
+      const objectKey = "objects/sealed";
+      const prepared = await storage.prepareUpload({
+        objectKey,
+        contentType: "text/plain",
+        expiresAt: futureExpiry(),
+      });
+      await storage.sealObject({ objectKey });
+      await storage.sealObject({ objectKey });
+      await assertContractRejects(
+        executeUpload(
+          options,
+          storage,
+          prepared,
+          "text/plain",
+          streamBytes(new Uint8Array([1, 2, 3])),
+        ),
+        "a sealed key must reject a still-valid create-only upload",
+      );
+      const marker = await storage.inspectObject({ objectKey });
+      assertContract(
+        marker?.size === 0,
+        "sealObject must leave a zero-byte marker at the exact key",
+      );
+      await storage.deleteObject({ objectKey });
+      await storage.deleteObject({ objectKey: replacedKey });
+      assertContract(
+        (await storage.inspectObject({ objectKey })) === null,
+        "final deletion must remove the terminal marker",
+      );
+    },
+  };
 }
 
 function createTransferCase(

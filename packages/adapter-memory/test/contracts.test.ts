@@ -38,6 +38,7 @@ describe("memory isolation", () => {
         expectedSize: 1,
         createdAt: "2026-01-01T00:00:00.000Z",
         expiresAt: "2026-01-01T00:15:00.000Z",
+        deleteAfter: "2026-01-08T00:15:00.000Z",
       },
     });
 

@@ -1,0 +1,39 @@
+{
+  "name": "@filepack/storage-local",
+  "version": "0.0.0",
+  "description": "Local disk ObjectStorage adapter for Filepack development",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "check-types": "tsc -p tsconfig.json --noEmit",
+    "lint": "eslint . --max-warnings 0",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@filepack/core": "workspace:*"
+  },
+  "devDependencies": {
+    "@filepack/eslint-config": "workspace:*",
+    "@filepack/typescript-config": "workspace:*",
+    "@types/node": "^20.0.0",
+    "eslint": "^9.39.1",
+    "typescript": "5.9.2",
+    "vitest": "^3.2.7"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

@@ -1,8 +1,8 @@
 # Filepack API reference
 
-> Status: core contracts and record adapters are implemented through D-026.
-> M4 adds the Web handler surface; M5 adds the browser client without changing
-> these direct lifecycle contracts.
+> Status: core contracts, record adapters, and object-storage adapters are
+> implemented through D-028. M4 adds the Web handler surface; M5 adds the
+> browser client without changing these direct lifecycle contracts.
 
 ## Shared types
 
@@ -209,6 +209,17 @@ export interface ActiveUploadAttempt {
   readonly expectedSize: number;
   readonly createdAt: IsoTimestamp;
   readonly expiresAt: IsoTimestamp;
+  readonly deleteAfter: IsoTimestamp;
+}
+
+export interface ObjectCleanupTarget {
+  readonly objectKey: ObjectKey;
+  readonly reason:
+    | "upload_failed"
+    | "upload_aborted"
+    | "upload_expired"
+    | "file_deleted";
+  readonly deleteAfter: IsoTimestamp;
 }
 
 export type TerminalAttemptStatus = "failed" | "aborted" | "expired";
@@ -219,6 +230,7 @@ export type AttemptForCompletion =
   | {
       readonly state: "terminal";
       readonly status: TerminalAttemptStatus;
+      readonly cleanup: ObjectCleanupTarget;
     }
   | null;
 ```
@@ -291,27 +303,108 @@ export interface ObjectStorage {
     readonly capability: string;
   }): Promise<DownloadBody | null>;
 
+  sealObject(input: { readonly objectKey: ObjectKey }): Promise<void>;
+
   deleteObject(input: { readonly objectKey: ObjectKey }): Promise<void>;
 }
 ```
 
 `writeObject` and `openDownload` accept capabilities, never client-selected
-keys. `deleteObject` succeeds when the object is already absent.
+keys. `sealObject` is a trusted server operation that replaces or creates the
+exact key with a zero-byte terminal marker. `deleteObject` succeeds when the
+object is already absent.
 Direct downloads encode attachment disposition into their signed URL and have
 no required request headers.
+
+## Object-storage adapters
+
+Local development storage requires an explicit absolute directory:
+
+```ts
+import { localAdapter } from "@filepack/storage-local";
+
+const storage = localAdapter({
+  directory: "/absolute/path/to/.filepack-objects",
+});
+```
+
+```ts
+export interface LocalAdapterOptions {
+  readonly directory: string;
+}
+
+export declare function localAdapter(
+  options: LocalAdapterOptions,
+): ObjectStorage;
+```
+
+Completed local objects persist across restarts. Upload and download
+capabilities are opaque, expiring, process-local values, so the adapter is
+development-only and supports one application process.
+
+AWS S3 and compatible services accept a host-configured SDK client:
+
+```ts
+import { S3Client } from "@aws-sdk/client-s3";
+import { s3Adapter } from "@filepack/storage-s3";
+
+const storage = s3Adapter({
+  client: new S3Client({ region: "us-east-1" }),
+  bucket: "private-files",
+});
+```
+
+Cloudflare R2's default jurisdiction has an explicit convenience factory:
+
+```ts
+import { r2Adapter } from "@filepack/storage-s3";
+
+const storage = r2Adapter({
+  accountId: process.env.CLOUDFLARE_ACCOUNT_ID!,
+  bucket: "private-files",
+  credentials: {
+    accessKeyId: process.env.R2_ACCESS_KEY_ID!,
+    secretAccessKey: process.env.R2_SECRET_ACCESS_KEY!,
+  },
+});
+```
+
+```ts
+export interface S3AdapterOptions {
+  readonly client: S3Client;
+  readonly bucket: string;
+}
+
+export interface R2Credentials {
+  readonly accessKeyId: string;
+  readonly secretAccessKey: string;
+}
+
+export interface R2AdapterOptions {
+  readonly accountId: string;
+  readonly bucket: string;
+  readonly credentials: R2Credentials;
+}
+
+export declare function s3Adapter(options: S3AdapterOptions): ObjectStorage;
+export declare function r2Adapter(options: R2AdapterOptions): ObjectStorage;
+```
+
+`r2Adapter` constructs an `S3Client` with the default-jurisdiction account
+endpoint and region `auto`, then delegates to the same implementation as
+`s3Adapter`. EU and FedRAMP jurisdiction buckets use `s3Adapter` with a
+host-configured jurisdiction endpoint. Both direct factories sign
+`Content-Type`, `If-None-Match: *`, the object key, and expiry. They encode
+attachment disposition in signed GET URLs. See
+[`OBJECT_STORAGE.md`](./OBJECT_STORAGE.md) for provider and CORS setup.
 
 ## FileRecordStore
 
 ```ts
-export interface ObjectCleanupClaim {
+export interface ObjectCleanupClaim extends ObjectCleanupTarget {
   readonly claimId: string;
-  readonly objectKey: ObjectKey;
-  readonly reason:
-    | "upload_failed"
-    | "upload_aborted"
-    | "upload_expired"
-    | "file_deleted";
   readonly leaseExpiresAt: IsoTimestamp;
+  readonly sealedAt?: IsoTimestamp;
 }
 
 export interface ReadyFilePage {
@@ -348,6 +441,7 @@ export interface FileRecordStore {
     | {
         readonly state: "terminal";
         readonly status: TerminalAttemptStatus;
+        readonly cleanup: ObjectCleanupTarget;
       }
     | null
   >;
@@ -355,12 +449,13 @@ export interface FileRecordStore {
   terminateAttempt(input: {
     readonly attemptId: UploadAttemptId;
     readonly ownerId: string;
-    readonly status: "failed" | "aborted";
+    readonly status: TerminalAttemptStatus;
     readonly terminatedAt: IsoTimestamp;
   }): Promise<
     | {
         readonly state: "terminated";
         readonly status: TerminalAttemptStatus;
+        readonly cleanup: ObjectCleanupTarget;
       }
     | { readonly state: "completed"; readonly file: ReadyFileRecord }
     | null
@@ -379,12 +474,16 @@ export interface FileRecordStore {
   markReadyFileDeleted(input: {
     readonly fileId: FileId;
     readonly deletedAt: IsoTimestamp;
-  }): Promise<DeletedFileRecord | null>;
+  }): Promise<{
+    readonly file: DeletedFileRecord;
+    readonly cleanup: ObjectCleanupTarget;
+  } | null>;
 
   claimExpiredAttempts(input: {
     readonly now: IsoTimestamp;
+    readonly leaseExpiresAt: IsoTimestamp;
     readonly limit: number;
-  }): Promise<number>;
+  }): Promise<readonly ObjectCleanupClaim[]>;
 
   claimObjectCleanup(input: {
     readonly now: IsoTimestamp;
@@ -397,6 +496,11 @@ export interface FileRecordStore {
     readonly completedAt: IsoTimestamp;
   }): Promise<boolean>;
 
+  deferObjectCleanup(input: {
+    readonly claimId: string;
+    readonly deferredAt: IsoTimestamp;
+  }): Promise<boolean>;
+
   listReadyFilesForReconciliation(input: {
     readonly cursor?: string;
     readonly limit: number;
@@ -406,9 +510,17 @@ export interface FileRecordStore {
 
 Unknown and wrong-owner attempt lookups both return `null`. Completion and
 termination own atomic race resolution. Termination, expiry, and deletion
-atomically enqueue cleanup. `completeObjectCleanup` returns `false` for a
-missing, expired, or replaced lease. Maintenance traversal is never exposed by
-handler or client APIs.
+atomically enqueue cleanup with a settlement deadline. Claims expose whether a
+trusted marker was already sealed. A worker uses `deferObjectCleanup` to
+persist that marker and release its exact lease generation until the deadline.
+`completeObjectCleanup` returns `false` for a missing, premature, expired, or
+replaced lease. Maintenance traversal is never exposed by handler or client
+APIs.
+
+`markReadyFileDeleted` returns both the tombstone and its persisted cleanup
+target. Core uses that exact `deleteAfter` after restarts or configuration
+changes. A repeated deletion re-enqueues missing cleanup work before returning
+the same semantic result.
 
 ## Record adapters
 
@@ -436,7 +548,9 @@ const records = drizzleAdapter(db);
 
 `@filepack/adapter-drizzle` exports `DrizzlePgDatabase`, `filepackFiles`,
 `filepackUploadAttempts`, `filepackObjectCleanup`, `filepackRecordsSchema`,
-`migrationStatements`, and `migrationSql`. The factory requires a
+`migrationStatements`, `migrationSql`, `d028MigrationStatements`, and
+`d028MigrationSql`. The D-028 exports are the additive migration for an
+existing M2 schema. The factory requires a
 transaction-capable Drizzle PostgreSQL database configured with the exported
 schema. It never applies migrations. See [`RECORD_STORES.md`](./RECORD_STORES.md).
 
@@ -455,6 +569,7 @@ export interface FilepackConfig<TRouter extends FilepackRouter> {
   readonly basePath?: string;
   readonly uploadTargetTtlSeconds?: number;
   readonly downloadTargetTtlSeconds?: number;
+  readonly cleanupSettlementSeconds?: number;
 }
 
 export interface UploadTarget {
@@ -472,7 +587,9 @@ export interface UploadPlan {
 ```
 
 Upload target lifetime defaults to 900 seconds. Download target lifetime
-defaults to 60 seconds.
+defaults to 60 seconds. Cleanup settlement defaults to 604,800 seconds. A
+terminal marker remains at the object key until the upload target expiry plus
+this settlement window.
 
 ```ts
 export interface FilepackApi<TRouter extends FilepackRouter> {
@@ -529,6 +646,8 @@ export interface FilepackApi<TRouter extends FilepackRouter> {
     readonly leaseSeconds?: number;
   }): Promise<{
     readonly claimed: number;
+    readonly sealed: number;
+    readonly deferred: number;
     readonly deleted: number;
     readonly failed: number;
   }>;

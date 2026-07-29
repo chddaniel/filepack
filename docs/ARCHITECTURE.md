@@ -2,7 +2,8 @@
 
 > Status: approved v0 target architecture. M1 implements the direct core
 > lifecycle and adapter contracts. M2 implements memory and Drizzle/PostgreSQL
-> record stores; later sections label pending surfaces.
+> record stores. M3 implements local, S3, and R2 object storage through D-028;
+> later sections label pending surfaces.
 
 ## Vision
 
@@ -104,11 +105,12 @@ results. UI packages are optional and future work.
 
 Stores bytes and creates short-lived upload or download targets. It is a
 purpose-level, Web-standard contract: `prepareUpload`, `writeObject`,
-`inspectObject`, `prepareDownload`, capability-scoped `openDownload`, and
-idempotent `deleteObject`. The first production adapter supports S3-compatible
-storage, including AWS S3 and Cloudflare R2. Upload targets must bind a unique
-attempt key, required content-type, and create-only condition; a completed
-target cannot overwrite its object during its remaining validity.
+`inspectObject`, `prepareDownload`, capability-scoped `openDownload`, trusted
+`sealObject`, and idempotent `deleteObject`. The first production adapter
+supports S3-compatible storage, including AWS S3 and Cloudflare R2. Upload
+targets bind a unique attempt key, required content-type, and create-only
+condition. Terminal transitions replace bytes with a zero-byte marker at that
+key, so remaining upload authority cannot rematerialize original bytes.
 
 `prepareUpload` returns an internal direct or handler-proxy target. The handler
 serializes both modes into one browser HTTP target shape. `writeObject` accepts
@@ -117,6 +119,14 @@ requires Node streams. `prepareDownload` returns a direct target or a temporary
 handler capability. `openDownload` redeems only that handler capability into a
 Web stream; it is not arbitrary object access. Object listing belongs to
 `FileRecordStore`, not storage.
+
+M3 provides `@filepack/storage-local` and `@filepack/storage-s3`. Local storage
+requires an absolute directory, persists completed object envelopes, and keeps
+temporary capabilities in one process. `s3Adapter` accepts a host-configured
+`S3Client`; `r2Adapter` configures Cloudflare's default-jurisdiction endpoint
+and `auto` region, then uses the same S3-compatible implementation. Other R2
+jurisdictions use a host-configured `S3Client`. Neither adapter creates buckets
+or configures CORS.
 
 ### Download delivery
 
@@ -140,8 +150,8 @@ claim expired attempts, lease pending object cleanup, and scan ready records
 through a maintenance-only reconciliation cursor. State transitions and cleanup
 enqueueing are atomic. Core generates cryptographically random opaque IDs. User
 listing is ready-only, owner-scoped, and keyset-paginated; deletion first
-revokes record access, then durable cleanup retries physical deletion
-separately.
+revokes record access and seals the object, then durable cleanup keeps the
+marker through its persisted settlement time before physical deletion.
 
 M2 provides `@filepack/adapter-memory` for development/tests and
 `@filepack/adapter-drizzle` for production PostgreSQL persistence. The Drizzle
@@ -171,6 +181,10 @@ Completion atomically marks the attempt completed and the record ready only
 after object verification. Failed verification, client cancellation, or expiry
 terminate both respective states. A terminal upload requires a new plan and
 new record; retries reuse the active attempt while its target remains valid.
+Each attempt persists a cleanup deadline derived from target expiry plus the
+configured settlement window. Terminal transitions seal the attempt key
+immediately. Cleanup defers the marker until that deadline, then deletes it
+under a generation-bound lease.
 
 `uploading` is client presentation state, never a persisted server state:
 direct storage transfer cannot reliably report browser progress to Filepack.

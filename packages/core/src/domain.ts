@@ -195,6 +195,22 @@ export interface ActiveUploadAttempt {
   readonly createdAt: IsoTimestamp;
   /** Timestamp after which completion must fail. */
   readonly expiresAt: IsoTimestamp;
+  /** Earliest time when the terminal object marker may be deleted. */
+  readonly deleteAfter: IsoTimestamp;
+}
+
+/** Durable object-cleanup target created by a lifecycle transition. */
+export interface ObjectCleanupTarget {
+  /** Server-generated key whose terminal marker is managed. */
+  readonly objectKey: ObjectKey;
+  /** Lifecycle transition that enqueued cleanup. */
+  readonly reason:
+    | "upload_failed"
+    | "upload_aborted"
+    | "upload_expired"
+    | "file_deleted";
+  /** Earliest time when the terminal marker may be deleted. */
+  readonly deleteAfter: IsoTimestamp;
 }
 
 /** Terminal state of an upload attempt. */
@@ -207,6 +223,7 @@ export type AttemptForCompletion =
   | {
       readonly state: "terminal";
       readonly status: TerminalAttemptStatus;
+      readonly cleanup: ObjectCleanupTarget;
     }
   | null;
 

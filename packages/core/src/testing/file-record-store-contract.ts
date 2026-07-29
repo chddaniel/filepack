@@ -180,7 +180,8 @@ function terminationCase(
       assertContract(
         claims.length === 1 &&
           claims[0]?.objectKey === pair.attempt.objectKey &&
-          claims[0].reason === "upload_aborted",
+          claims[0].reason === "upload_aborted" &&
+          claims[0].deleteAfter === pair.attempt.deleteAfter,
         "termination must enqueue exactly one reasoned cleanup job",
       );
     },
@@ -265,18 +266,19 @@ async function verifyCompletionExpiryRace(
   const expire = () =>
     store.claimExpiredAttempts({
       now: "2026-01-01T00:16:00.000Z",
+      leaseExpiresAt: "2026-01-01T00:17:00.000Z",
       limit: 1,
     });
   let completion: Awaited<ReturnType<typeof complete>>;
   let expiredCount: number;
   if (expiryFirst) {
     const [count, result] = await Promise.all([expire(), complete()]);
-    expiredCount = count;
+    expiredCount = count.length;
     completion = result;
   } else {
     const [result, count] = await Promise.all([complete(), expire()]);
     completion = result;
-    expiredCount = count;
+    expiredCount = count.length;
   }
   const final = await store.getAttemptForCompletion({
     attemptId: pair.attempt.id,
@@ -329,10 +331,13 @@ function deleteRaceCase(
         }),
       ]);
       assertContract(
-        results.some((result) => result?.status === "deleted") &&
-          results.every(
-            (result) => result === null || result.status === "deleted",
-          ),
+        results.every(
+          (result) =>
+            result?.file.status === "deleted" &&
+            result.cleanup.objectKey === pair.attempt.objectKey &&
+            result.cleanup.reason === "file_deleted" &&
+            result.cleanup.deleteAfter === pair.attempt.deleteAfter,
+        ),
         "concurrent deletion must converge on the deleted state",
       );
       assertContract(
@@ -347,6 +352,46 @@ function deleteRaceCase(
       assertContract(
         claims.length === 1 && claims[0]?.reason === "file_deleted",
         "concurrent deletion must enqueue one cleanup job",
+      );
+      const claim = claims[0];
+      assertContract(
+        claim !== undefined &&
+          (await store.deferObjectCleanup({
+            claimId: claim.claimId,
+            deferredAt: "2026-01-01T00:03:30.000Z",
+          })),
+        "deleted-file cleanup must defer before settlement",
+      );
+      const due = await store.claimObjectCleanup({
+        now: "2026-01-08T00:16:00.000Z",
+        leaseExpiresAt: "2026-01-08T00:17:00.000Z",
+        limit: 10,
+      });
+      assertContract(
+        due[0] !== undefined &&
+          (await store.completeObjectCleanup({
+            claimId: due[0].claimId,
+            completedAt: "2026-01-08T00:16:30.000Z",
+          })),
+        "deleted-file cleanup must acknowledge after settlement",
+      );
+      const repeated = await store.markReadyFileDeleted({
+        fileId: pair.file.id,
+        deletedAt: "2026-01-08T00:17:00.000Z",
+      });
+      assertContract(
+        repeated?.cleanup.deleteAfter === pair.attempt.deleteAfter,
+        "repeated deletion must return the persisted cleanup target",
+      );
+      assertContract(
+        (
+          await store.claimObjectCleanup({
+            now: "2026-01-08T00:18:00.000Z",
+            leaseExpiresAt: "2026-01-08T00:19:00.000Z",
+            limit: 10,
+          })
+        ).length === 1,
+        "repeated deletion must restore missing cleanup work",
       );
     },
   };
@@ -407,11 +452,45 @@ function cleanupLeaseCase(
         "stale cleanup acknowledgment must fail",
       );
       assertContract(
-        await store.completeObjectCleanup({
+        !(await store.deferObjectCleanup({
+          claimId: firstClaim.claimId,
+          deferredAt: "2026-01-01T00:04:30.000Z",
+        })),
+        "stale cleanup deferral must fail",
+      );
+      assertContract(
+        await store.deferObjectCleanup({
           claimId: secondClaim.claimId,
-          completedAt: "2026-01-01T00:04:30.000Z",
+          deferredAt: "2026-01-01T00:04:30.000Z",
         }),
-        "live cleanup acknowledgment must succeed",
+        "live cleanup deferral must succeed",
+      );
+      assertContract(
+        (
+          await store.claimObjectCleanup({
+            now: "2026-01-02T00:00:00.000Z",
+            leaseExpiresAt: "2026-01-02T00:01:00.000Z",
+            limit: 1,
+          })
+        ).length === 0,
+        "sealed cleanup must stay deferred until settlement",
+      );
+      const due = await store.claimObjectCleanup({
+        now: "2026-01-08T00:16:00.000Z",
+        leaseExpiresAt: "2026-01-08T00:17:00.000Z",
+        limit: 1,
+      });
+      assertContract(
+        due[0]?.sealedAt === "2026-01-01T00:04:30.000Z",
+        "settled cleanup must retain its sealed generation state",
+      );
+      assertContract(
+        due[0] !== undefined &&
+          (await store.completeObjectCleanup({
+            claimId: due[0].claimId,
+            completedAt: "2026-01-08T00:16:30.000Z",
+          })),
+        "due cleanup acknowledgment must succeed",
       );
     },
   };
@@ -543,6 +622,7 @@ function makePair(
       expectedSize: 1,
       createdAt,
       expiresAt,
+      deleteAfter: "2026-01-08T00:15:00.000Z",
     },
   };
 }

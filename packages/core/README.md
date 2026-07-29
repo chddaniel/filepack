@@ -12,6 +12,7 @@ and the `ObjectStorage` and `FileRecordStore` contracts. Adapter packages use
 runner-neutral contract cases from `@filepack/core/testing`.
 
 See the repository
-[M1 API reference](https://github.com/chddaniel/filepack/blob/main/docs/API_REFERENCE.md)
-for the approved direct lifecycle surface. The Web handler, browser client,
-and concrete adapters are separate milestones.
+[API reference](https://github.com/chddaniel/filepack/blob/main/docs/API_REFERENCE.md)
+for the approved direct lifecycle surface. Terminal attempts use trusted
+zero-byte object markers and durable settlement cleanup. Web handler and
+browser client remain separate milestones.

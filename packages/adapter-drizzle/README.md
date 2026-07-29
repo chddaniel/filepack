@@ -16,3 +16,5 @@ const records = drizzleAdapter(db);
 
 Apply the exported `migrationSql` through the host migration system before
 startup. The adapter never creates or changes tables automatically.
+Existing M2 installations can apply the additive `d028MigrationSql` instead.
+It adds cleanup deadlines and durable marker state.

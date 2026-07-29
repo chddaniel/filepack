@@ -76,13 +76,17 @@ provider behavior.
 | PUT returns `412`                       | Complete to verify first successful create; never overwrite |
 | Object temporarily absent at completion | Retryable while attempt remains active                      |
 | Expired, failed, or aborted attempt     | Terminal; create new plan                                   |
-| Storage deletion fails                  | Record remains deleted; cleanup retries object deletion     |
+| Storage sealing fails                   | Terminal state remains durable; cleanup retries sealing     |
+| Marker deferral fails                   | Lease expires; a later worker reseals and retries deferral  |
+| Storage deletion fails                  | Marker remains durable; cleanup retries after lease expiry  |
 
 An expiry reaper atomically claims stale attempts, terminates them, and
 enqueues possible objects for durable cleanup. Failed, aborted, expired, and
-deleted records produce the same leased cleanup work. A worker calls
-idempotent storage deletion and acknowledges success; an expired lease makes
-the work reclaimable after failure or crash.
+deleted records produce the same leased cleanup work. A worker first calls
+idempotent trusted sealing. Before `deleteAfter`, it durably records the marker
+and releases only its matching lease generation. At or after `deleteAfter`, it
+deletes and acknowledges the marker. An expired lease makes either phase
+reclaimable after failure or crash.
 
 Trusted reconciliation traverses ready records through a maintenance-only
 cursor and detects records whose object is absent. This traversal never

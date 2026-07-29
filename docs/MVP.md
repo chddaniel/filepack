@@ -1,8 +1,8 @@
 # Filepack — v0 MVP
 
-> Status: approved v0 target. The direct core lifecycle and record adapters are
-> implemented through D-026; handler, client, and storage adapters remain later
-> milestones.
+> Status: approved v0 target. The direct core lifecycle, record adapters, and
+> object-storage adapters are implemented through D-028. Handler and client
+> remain later milestones.
 
 ## Goal
 
@@ -29,6 +29,7 @@ server handler, and one client call.
 - `FileRecordStore` contract and memory reference
 - Local storage for development through a temporary same-origin handler PUT
 - One S3-compatible adapter for AWS S3 and Cloudflare R2
+- Terminal zero-byte markers that settle late upload authority before deletion
 - Headless browser client
 - Framework-neutral server handler
 - Optional Chatpack metadata bridge
@@ -74,8 +75,10 @@ UTF-8 encoded JSON. Clients receive input types from an exported, type-only
 router alias; they do not import a server instance at runtime.
 
 The core factory is `createFilepack`; its direct lifecycle operations are
-implemented in M1. Browser-client names, remaining HTTP paths, adapter
-configuration, and handler serialization remain pending.
+implemented in M1. Local, S3, and R2 adapter configuration is implemented in
+M3, including settlement-aware cleanup from D-028. Browser-client names,
+remaining HTTP paths, and handler serialization
+remain pending.
 
 ```ts
 import { z } from "zod";

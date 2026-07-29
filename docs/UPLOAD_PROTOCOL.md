@@ -1,6 +1,6 @@
 # Filepack v0 upload protocol
 
-> Status: approved through D-025. Exact HTTP error mapping and JSON
+> Status: approved through D-028. Exact HTTP error mapping and JSON
 > serialization conventions remain M4 decisions.
 
 ## Boundary
@@ -52,6 +52,12 @@ upload. If browser retry receives `412 Precondition Failed`, it calls complete:
 the first PUT may already have succeeded. The adapter must use only provider
 capabilities supported by both first production providers.
 
+When an attempt becomes failed, aborted, expired, or deleted, trusted server
+code replaces or creates its exact key with a zero-byte terminal marker. The
+marker makes any still-valid create-only PUT fail. Filepack retains it until
+the upload target expiry plus `cleanupSettlementSeconds`, then deletes it.
+Settlement defaults to 604,800 seconds.
+
 ## Local PUT
 
 The local adapter returns this same-origin temporary handler target:
@@ -64,9 +70,11 @@ x-filepack-upload-capability: <opaque capability>
 The handler retrieves only an active attempt, rejects an absent, expired, or
 terminal attempt identically, checks the request content type, then streams the
 bytes to local development storage. Storage validates capability binding and
-expiry. A race with abort or expiry may create an orphan but can never restore
-readiness; durable cleanup removes it. This is development-only; Filepack does
-not claim local disk follows the production direct-upload topology.
+expiry. A race with abort or expiry may write bytes first, but trusted marker
+replacement settles the exact key and prevents readiness. Durable cleanup
+retries sealing, retains the marker through settlement, then deletes it. This
+is development-only; Filepack does not claim local disk follows the production
+direct-upload topology.
 
 ## Local download target
 
@@ -92,8 +100,9 @@ terminal attempts cannot be revived.
 
 The client may retry completion after network loss or temporary object
 visibility failure. Permanent mismatch fails the attempt and record. Aborting
-or expiring an attempt prevents readiness; a late successful PUT becomes an
-orphan for cleanup.
+or expiring an attempt prevents readiness. Terminal lookup returns the cleanup
+target so core can retry trusted sealing. If settlement already passed, the
+worker seals and immediately deletes the marker.
 
 Filepack does not inspect bytes or assert that declared MIME type reflects file
 contents in v0. It does not require client checksums in v0; ETag/checksum use
@@ -105,3 +114,6 @@ The client uses XHR for PUT progress and cancellation, then `fetch` for
 control operations. The host configures S3/R2 CORS to allow PUT from intended
 origins and the signed request headers. No storage credential is sent to the
 browser.
+
+See [`OBJECT_STORAGE.md`](./OBJECT_STORAGE.md) for AWS S3 and Cloudflare R2
+permissions and CORS examples.

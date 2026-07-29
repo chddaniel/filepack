@@ -1,7 +1,7 @@
 # Filepack security
 
-> Status: M1 core validation and M2 record adapters are implemented through
-> D-026. Handler and storage adapters remain pending.
+> Status: core validation, record adapters, and storage adapters are
+> implemented through D-028. The Web handler remains pending.
 
 ## Trust boundary
 
@@ -22,6 +22,24 @@ Local upload capability travels only in `x-filepack-upload-capability`, not in
 the URL. Before accepting bytes, the handler requires the attempt to remain
 active and the declared content type to match. Storage independently validates
 capability binding and expiry.
+
+Local storage hashes object keys into fixed filenames and publishes completed
+objects atomically. Temporary files use create-exclusive, no-follow opens and
+are removed after stream failure or a lost create race. Capabilities remain
+only in process memory. Trusted sealing writes a zero-byte marker to a fresh
+staging file, syncs it, and atomically replaces the exact hashed path. A
+symlink at that path is replaced; its target is never followed.
+Same-key publication, sealing, and deletion use shared in-process generation
+coordination across local-adapter instances. A stream writes temporary bytes
+without holding the lock, then rechecks generation and capability expiry in
+the publication critical section. A seal or delete that occurred during the
+stream makes publication fail.
+
+S3-compatible upload signatures include `Content-Type` and
+`If-None-Match: *`. Direct download signatures include attachment disposition.
+Provider secret keys and authorization headers never enter target data.
+Trusted sealing uses server credentials to overwrite the exact key with a
+zero-byte marker. Browser capabilities cannot invoke this operation.
 
 ## Authentication
 
@@ -90,7 +108,7 @@ authenticated delivery, sanitization, CSP, and scanning boundary themselves.
 | Hostile or excessive route metadata    | Prevent: prototype-safe exact copy with depth, node-count, and UTF-8 encoded-size budgets                                 |
 | Guessed file or attempt id             | Prevent: implementation must use cryptographically random opaque IDs; authorization still required                        |
 | Another user's file access             | Prevent: authenticated owner default and explicit file-access hook                                                        |
-| Expired/replayed upload target         | Prevent: short expiry and create-only PUT; capability remains secret-bearing until expiry                                 |
+| Expired/replayed upload target         | Prevent: short expiry, create-only PUT, and terminal marker retained through settlement                                   |
 | Arbitrary object key / overwrite       | Prevent: server-generated unique attempt key and signed `If-None-Match: *`                                                |
 | Foreign completion / abort             | Prevent: attempt-owner authorization and terminal state checks                                                            |
 | Malicious file name / header injection | Prevent: never interpolate raw names into headers; use safe attachment filename encoding and generated fallback           |
@@ -99,5 +117,5 @@ authenticated delivery, sanitization, CSP, and scanning boundary themselves.
 | Signed target leak                     | Mitigate: short expiry, owner authorization before issue, no logging guidance; bearer leaks cannot be revoked generically |
 | Arbitrary local object read            | Prevent: handler download capability selects one object; `openDownload` accepts no client object key                      |
 | Abandoned-upload denial of service     | Mitigate: attempt expiry, orphan cleanup, and host rate limiting/quota                                                    |
-| Cleanup worker crash                   | Mitigate: durable cleanup work with expiring exclusive leases and idempotent storage deletion                             |
+| Cleanup worker crash                   | Mitigate: durable marker state, generation-bound deferral, expiring leases, and idempotent seal/delete recovery           |
 | Record/object inconsistency            | Mitigate: atomic completion, durable cleanup, maintenance-only reconciliation, and bounded terminal retention             |

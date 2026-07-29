@@ -25,6 +25,7 @@ export {
   type IsoTimestamp,
   type JsonPrimitive,
   type JsonValue,
+  type ObjectCleanupTarget,
   type ObjectKey,
   type PendingFileRecord,
   type ReadyFileRecord,

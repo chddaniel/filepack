@@ -7,6 +7,8 @@ import { drizzle } from "drizzle-orm/pglite";
 import { describe, expect, it } from "vitest";
 
 import {
+  d028MigrationSql,
+  d028MigrationStatements,
   drizzleAdapter,
   filepackFiles,
   filepackObjectCleanup,
@@ -53,6 +55,10 @@ describe("Drizzle schema and migration", () => {
     );
     expect(getTableName(filepackObjectCleanup)).toBe("filepack_object_cleanup");
     expect(migrationSql).toBe(`${migrationStatements.join(";\n\n")};\n`);
+    expect(d028MigrationSql).toBe(
+      `${d028MigrationStatements.join(";\n\n")};\n`,
+    );
+    expect(migrationStatements.slice(-10)).toEqual(d028MigrationStatements);
     expect(readDrizzleSchema()).toEqual(SCHEMA_ORACLE);
 
     const client = new PGlite();
@@ -132,6 +138,106 @@ describe("Drizzle schema and migration", () => {
          ORDER BY tbl.relname, idx.relname`,
       );
       expect(indexes.rows).toEqual(CATALOG_INDEX_ORACLE);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("applies the additive D-028 migration to an existing M2 schema", async () => {
+    const client = new PGlite();
+    try {
+      await client.exec(`
+        CREATE TABLE "filepack_upload_attempts" (
+          "id" text PRIMARY KEY NOT NULL,
+          "object_key" text NOT NULL,
+          "expires_at" timestamp with time zone NOT NULL
+        );
+        CREATE TABLE "filepack_object_cleanup" (
+          "object_key" text PRIMARY KEY NOT NULL,
+          "reason" text NOT NULL,
+          "claim_id" text,
+          "lease_expires_at" timestamp with time zone,
+          "created_at" timestamp with time zone NOT NULL
+        );
+        CREATE INDEX "filepack_object_cleanup_claim_idx"
+          ON "filepack_object_cleanup" ("lease_expires_at", "created_at", "object_key");
+        INSERT INTO "filepack_upload_attempts" ("id", "object_key", "expires_at")
+          VALUES ('attempt-linked', 'objects/linked', '2026-01-01T00:15:00.000Z');
+        INSERT INTO "filepack_object_cleanup"
+          ("object_key", "reason", "created_at")
+          VALUES
+            ('objects/linked', 'upload_expired', '2026-01-01T00:16:00.000Z'),
+            ('objects/orphan', 'file_deleted', '2026-01-02T00:00:00.000Z');
+      `);
+      for (const statement of d028MigrationStatements) {
+        await client.exec(`${statement};`);
+      }
+
+      const attempts = await client.query<{
+        id: string;
+        delete_after: Date;
+      }>(
+        `SELECT "id", "delete_after" FROM "filepack_upload_attempts" ORDER BY "id"`,
+      );
+      expect(attempts.rows).toEqual([
+        {
+          id: "attempt-linked",
+          delete_after: new Date("2026-01-08T00:15:00.000Z"),
+        },
+      ]);
+
+      const cleanup = await client.query<{
+        object_key: string;
+        delete_after: Date;
+        sealed_at: Date | null;
+      }>(
+        `SELECT "object_key", "delete_after", "sealed_at"
+         FROM "filepack_object_cleanup" ORDER BY "object_key"`,
+      );
+      expect(cleanup.rows).toEqual([
+        {
+          object_key: "objects/linked",
+          delete_after: new Date("2026-01-08T00:15:00.000Z"),
+          sealed_at: null,
+        },
+        {
+          object_key: "objects/orphan",
+          delete_after: new Date("2026-01-09T00:00:00.000Z"),
+          sealed_at: null,
+        },
+      ]);
+
+      const nullable = await client.query<{
+        table_name: string;
+        column_name: string;
+        is_nullable: string;
+      }>(
+        `SELECT table_name, column_name, is_nullable
+         FROM information_schema.columns
+         WHERE (table_name, column_name) IN (
+           ('filepack_upload_attempts', 'delete_after'),
+           ('filepack_object_cleanup', 'delete_after'),
+           ('filepack_object_cleanup', 'sealed_at')
+         )
+         ORDER BY table_name, column_name`,
+      );
+      expect(nullable.rows).toEqual([
+        {
+          table_name: "filepack_object_cleanup",
+          column_name: "delete_after",
+          is_nullable: "NO",
+        },
+        {
+          table_name: "filepack_object_cleanup",
+          column_name: "sealed_at",
+          is_nullable: "YES",
+        },
+        {
+          table_name: "filepack_upload_attempts",
+          column_name: "delete_after",
+          is_nullable: "NO",
+        },
+      ]);
     } finally {
       await client.close();
     }
@@ -288,7 +394,13 @@ const SCHEMA_ORACLE = [
       {
         name: "filepack_object_cleanup_claim_idx",
         unique: false,
-        columns: ["lease_expires_at", "created_at", "object_key"],
+        columns: [
+          "sealed_at",
+          "delete_after",
+          "lease_expires_at",
+          "created_at",
+          "object_key",
+        ],
       },
     ],
   },
@@ -482,7 +594,13 @@ const CATALOG_INDEX_ORACLE: readonly CatalogIndex[] = [
     table_name: "filepack_object_cleanup",
     index_name: "filepack_object_cleanup_claim_idx",
     is_unique: false,
-    columns: ["lease_expires_at", "created_at", "object_key"],
+    columns: [
+      "sealed_at",
+      "delete_after",
+      "lease_expires_at",
+      "created_at",
+      "object_key",
+    ],
   },
   {
     table_name: "filepack_object_cleanup",

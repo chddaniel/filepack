@@ -24,6 +24,7 @@ function setup(
       typeof createFilepack
     >[0]["authorizeFile"];
     readonly basePath?: string;
+    readonly cleanupSettlementSeconds?: number;
   } = {},
 ) {
   const storage = new FakeObjectStorage();
@@ -46,6 +47,9 @@ function setup(
       ? {}
       : { authorizeFile: input.authorizeFile }),
     ...(input.basePath === undefined ? {} : { basePath: input.basePath }),
+    ...(input.cleanupSettlementSeconds === undefined
+      ? {}
+      : { cleanupSettlementSeconds: input.cleanupSettlementSeconds }),
   });
   return { api, records, storage };
 }
@@ -141,11 +145,22 @@ describe("Filepack lifecycle", () => {
     await expect(
       fixture.api.getFile({ actor: owner, fileId: plan.fileId }),
     ).rejects.toMatchObject({ code: "FILE_NOT_FOUND" });
-    expect(fixture.storage.objects.size).toBe(0);
+    expect(fixture.storage.objects.size).toBe(1);
+    expect([...fixture.storage.objects.values()][0]?.bytes).toHaveLength(0);
     expect(fixture.records.cleanupJobs).toHaveLength(1);
 
     await expect(fixture.api.runObjectCleanup()).resolves.toEqual({
       claimed: 1,
+      sealed: 1,
+      deferred: 1,
+      deleted: 0,
+      failed: 0,
+    });
+    vi.advanceTimersByTime(7 * 24 * 60 * 60 * 1000 + 16 * 60 * 1000);
+    await expect(fixture.api.runObjectCleanup()).resolves.toEqual({
+      claimed: 1,
+      sealed: 0,
+      deferred: 0,
       deleted: 1,
       failed: 0,
     });
@@ -334,6 +349,16 @@ describe("Filepack lifecycle", () => {
     );
     await expect(fixture.api.runObjectCleanup()).resolves.toEqual({
       claimed: 1,
+      sealed: 1,
+      deferred: 1,
+      deleted: 0,
+      failed: 0,
+    });
+    vi.advanceTimersByTime(7 * 24 * 60 * 60 * 1000 + 16 * 60 * 1000);
+    await expect(fixture.api.runObjectCleanup()).resolves.toEqual({
+      claimed: 1,
+      sealed: 0,
+      deferred: 0,
       deleted: 1,
       failed: 0,
     });
@@ -372,6 +397,137 @@ describe("Filepack lifecycle", () => {
     );
   });
 
+  it("blocks late upload replay and recovers seal, defer, and delete failures", async () => {
+    const fixture = setup({ cleanupSettlementSeconds: 0 });
+    const [plan] = await fixture.api.createUploadPlans({
+      actor: owner,
+      route: "documents",
+      routeInput: undefined,
+      files: [descriptor],
+    });
+    if (plan === undefined) {
+      throw new Error("expected upload plan");
+    }
+    const attempt = fixture.records.attempts.get(plan.attemptId)?.attempt;
+    const capability = plan.target.headers[UPLOAD_CAPABILITY_HEADER];
+    if (attempt === undefined || capability === undefined) {
+      throw new Error("expected active handler upload");
+    }
+    expect(attempt.deleteAfter).toBe("2026-01-01T00:15:00.000Z");
+
+    fixture.storage.failSeal = true;
+    await expectFilepackError(
+      fixture.api.abortUpload({ actor: owner, attemptId: plan.attemptId }),
+      "STORAGE_UNAVAILABLE",
+    );
+    fixture.storage.failSeal = false;
+    await expect(
+      fixture.api.abortUpload({ actor: owner, attemptId: plan.attemptId }),
+    ).resolves.toEqual({ status: "aborted" });
+    await expect(
+      fixture.storage.writeObject({
+        capability,
+        contentType: descriptor.type,
+        body: streamBytes(new Uint8Array([1, 2, 3])),
+      }),
+    ).rejects.toThrow("object already exists");
+    expect(fixture.storage.objects.get(attempt.objectKey)?.bytes).toHaveLength(
+      0,
+    );
+
+    fixture.records.failDefer = true;
+    await expect(fixture.api.runObjectCleanup()).resolves.toEqual({
+      claimed: 1,
+      sealed: 1,
+      deferred: 0,
+      deleted: 0,
+      failed: 1,
+    });
+    fixture.records.failDefer = false;
+    vi.advanceTimersByTime(61_000);
+    await expect(fixture.api.runObjectCleanup()).resolves.toEqual({
+      claimed: 1,
+      sealed: 1,
+      deferred: 1,
+      deleted: 0,
+      failed: 0,
+    });
+
+    vi.advanceTimersByTime(15 * 60 * 1000);
+    fixture.storage.failDelete = true;
+    await expect(fixture.api.runObjectCleanup()).resolves.toEqual({
+      claimed: 1,
+      sealed: 0,
+      deferred: 0,
+      deleted: 0,
+      failed: 1,
+    });
+    fixture.storage.failDelete = false;
+    vi.advanceTimersByTime(61_000);
+    await expect(fixture.api.runObjectCleanup()).resolves.toEqual({
+      claimed: 1,
+      sealed: 0,
+      deferred: 0,
+      deleted: 1,
+      failed: 0,
+    });
+    expect(fixture.storage.objects.has(attempt.objectKey)).toBe(false);
+  });
+
+  it("does not defer cleanup after sealing outlives its lease", async () => {
+    const fixture = setup();
+    const [plan] = await fixture.api.createUploadPlans({
+      actor: owner,
+      route: "documents",
+      routeInput: undefined,
+      files: [descriptor],
+    });
+    if (plan === undefined) {
+      throw new Error("expected upload plan");
+    }
+    fixture.storage.failSeal = true;
+    await expectFilepackError(
+      fixture.api.abortUpload({ actor: owner, attemptId: plan.attemptId }),
+      "STORAGE_UNAVAILABLE",
+    );
+    fixture.storage.failSeal = false;
+    const seal = fixture.storage.sealObject.bind(fixture.storage);
+    vi.spyOn(fixture.storage, "sealObject").mockImplementation(
+      async (input) => {
+        vi.advanceTimersByTime(61_000);
+        await seal(input);
+      },
+    );
+
+    await expect(fixture.api.runObjectCleanup()).resolves.toEqual({
+      claimed: 1,
+      sealed: 1,
+      deferred: 0,
+      deleted: 0,
+      failed: 1,
+    });
+  });
+
+  it("deletes an immediate terminal marker after settlement", async () => {
+    const fixture = setup({ cleanupSettlementSeconds: 0 });
+    const plan = await planAndWrite(fixture);
+    await fixture.api.completeUpload({
+      actor: owner,
+      attemptId: plan.attemptId,
+    });
+    const attempt = fixture.records.attempts.get(plan.attemptId)?.attempt;
+    if (attempt === undefined) {
+      throw new Error("expected completed attempt");
+    }
+    vi.advanceTimersByTime(16 * 60 * 1000);
+
+    await expect(
+      fixture.api.deleteFile({ actor: owner, fileId: plan.fileId }),
+    ).resolves.toEqual({ status: "deleted" });
+    expect(fixture.storage.objects.has(attempt.objectKey)).toBe(false);
+    expect(fixture.records.cleanupJobs).toHaveLength(1);
+  });
+
   it("reaps expiry, recovers cleanup leases, and retries failed deletes", async () => {
     const fixture = setup();
     const [plan] = await fixture.api.createUploadPlans({
@@ -397,19 +553,33 @@ describe("Filepack lifecycle", () => {
     await expect(fixture.api.reapExpiredUploads()).resolves.toEqual({
       expired: 1,
     });
+    expect(fixture.storage.objects.get(attempt.objectKey)?.bytes).toHaveLength(
+      0,
+    );
+    vi.advanceTimersByTime(7 * 24 * 60 * 60 * 1000);
     fixture.storage.failDelete = true;
     await expect(
       fixture.api.runObjectCleanup({ leaseSeconds: 1 }),
-    ).resolves.toEqual({ claimed: 1, deleted: 0, failed: 1 });
+    ).resolves.toEqual({
+      claimed: 1,
+      sealed: 0,
+      deferred: 0,
+      deleted: 0,
+      failed: 1,
+    });
     fixture.storage.failDelete = false;
     await expect(fixture.api.runObjectCleanup()).resolves.toEqual({
       claimed: 0,
+      sealed: 0,
+      deferred: 0,
       deleted: 0,
       failed: 0,
     });
     vi.advanceTimersByTime(2_000);
     await expect(fixture.api.runObjectCleanup()).resolves.toEqual({
       claimed: 1,
+      sealed: 0,
+      deferred: 0,
       deleted: 1,
       failed: 0,
     });
@@ -462,22 +632,32 @@ describe("Filepack lifecycle", () => {
     });
   });
 
-  it("keeps deletion durable when immediate storage deletion fails", async () => {
+  it("retries sealing after deletion was durably tombstoned", async () => {
     const fixture = setup();
     const plan = await planAndWrite(fixture);
     await fixture.api.completeUpload({
       actor: owner,
       attemptId: plan.attemptId,
     });
-    fixture.storage.failDelete = true;
+    fixture.storage.failSeal = true;
 
-    await expect(
+    await expectFilepackError(
       fixture.api.deleteFile({ actor: owner, fileId: plan.fileId }),
-    ).resolves.toEqual({ status: "deleted" });
+      "STORAGE_UNAVAILABLE",
+    );
     expect(fixture.records.cleanupJobs).toHaveLength(1);
     await expect(
       fixture.api.getFile({ actor: owner, fileId: plan.fileId }),
     ).rejects.toMatchObject({ code: "FILE_NOT_FOUND" });
+    fixture.storage.failSeal = false;
+    await expect(
+      fixture.api.deleteFile({ actor: owner, fileId: plan.fileId }),
+    ).resolves.toEqual({ status: "deleted" });
+    expect(
+      fixture.storage.objects.get(
+        fixture.records.cleanupJobs[0]?.objectKey ?? "missing",
+      )?.bytes,
+    ).toHaveLength(0);
   });
 
   it("does not reveal whether an unknown file exists during delete", async () => {

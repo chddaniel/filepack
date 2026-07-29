@@ -16,6 +16,7 @@ import type {
   FileRecordStore,
   IsoTimestamp,
   ObjectCleanupClaim,
+  ObjectCleanupTarget,
   ObjectKey,
   PendingFileRecord,
   ReadyFilePage,
@@ -32,8 +33,10 @@ interface StoredAttempt {
 interface CleanupJob {
   readonly objectKey: ObjectKey;
   readonly reason: ObjectCleanupClaim["reason"];
+  readonly deleteAfter: IsoTimestamp;
   claimId?: string;
   leaseExpiresAt?: IsoTimestamp;
+  sealedAt?: IsoTimestamp;
 }
 
 interface ReadyCursor {
@@ -87,7 +90,11 @@ class MemoryAdapter implements FileRecordStore {
     if (stored.status === "completed") {
       return { state: "completed", file: this.completedFile(stored) };
     }
-    return { state: "terminal", status: stored.status };
+    return {
+      state: "terminal",
+      status: stored.status,
+      cleanup: cleanupTarget(stored.attempt, stored.status),
+    };
   }
 
   async getActiveAttemptForTransfer(input: {
@@ -108,7 +115,11 @@ class MemoryAdapter implements FileRecordStore {
     readonly completedAt: IsoTimestamp;
   }): Promise<
     | { readonly state: "completed"; readonly file: ReadyFileRecord }
-    | { readonly state: "terminal"; readonly status: TerminalAttemptStatus }
+    | {
+        readonly state: "terminal";
+        readonly status: TerminalAttemptStatus;
+        readonly cleanup: ObjectCleanupTarget;
+      }
     | null
   > {
     const stored = this.attempts.get(input.attemptId);
@@ -119,11 +130,19 @@ class MemoryAdapter implements FileRecordStore {
       return { state: "completed", file: this.completedFile(stored) };
     }
     if (stored.status !== "active") {
-      return { state: "terminal", status: stored.status };
+      return {
+        state: "terminal",
+        status: stored.status,
+        cleanup: cleanupTarget(stored.attempt, stored.status),
+      };
     }
     if (compareTime(stored.attempt.expiresAt, input.completedAt) <= 0) {
       this.terminateActive(stored, "expired", input.completedAt);
-      return { state: "terminal", status: "expired" };
+      return {
+        state: "terminal",
+        status: "expired",
+        cleanup: cleanupTarget(stored.attempt, "expired"),
+      };
     }
     if (!objectMatchesAttempt(stored.attempt, input.object)) {
       throw new Error("Verified object does not match the active attempt.");
@@ -155,10 +174,14 @@ class MemoryAdapter implements FileRecordStore {
   async terminateAttempt(input: {
     readonly attemptId: UploadAttemptId;
     readonly ownerId: string;
-    readonly status: "failed" | "aborted";
+    readonly status: TerminalAttemptStatus;
     readonly terminatedAt: IsoTimestamp;
   }): Promise<
-    | { readonly state: "terminated"; readonly status: TerminalAttemptStatus }
+    | {
+        readonly state: "terminated";
+        readonly status: TerminalAttemptStatus;
+        readonly cleanup: ObjectCleanupTarget;
+      }
     | { readonly state: "completed"; readonly file: ReadyFileRecord }
     | null
   > {
@@ -170,10 +193,18 @@ class MemoryAdapter implements FileRecordStore {
       return { state: "completed", file: this.completedFile(stored) };
     }
     if (stored.status !== "active") {
-      return { state: "terminated", status: stored.status };
+      return {
+        state: "terminated",
+        status: stored.status,
+        cleanup: cleanupTarget(stored.attempt, stored.status),
+      };
     }
     this.terminateActive(stored, input.status, input.terminatedAt);
-    return { state: "terminated", status: input.status };
+    return {
+      state: "terminated",
+      status: input.status,
+      cleanup: cleanupTarget(stored.attempt, input.status),
+    };
   }
 
   async getReadyFile(input: {
@@ -201,8 +232,24 @@ class MemoryAdapter implements FileRecordStore {
   async markReadyFileDeleted(input: {
     readonly fileId: FileId;
     readonly deletedAt: IsoTimestamp;
-  }): Promise<DeletedFileRecord | null> {
+  }): Promise<{
+    readonly file: DeletedFileRecord;
+    readonly cleanup: ObjectCleanupTarget;
+  } | null> {
     const file = this.records.get(input.fileId);
+    if (file?.status === "deleted") {
+      const attempt = this.attemptForFile(file.id);
+      const cleanup = deletedCleanup(
+        file.objectKey,
+        attempt.attempt.deleteAfter,
+      );
+      this.enqueueCleanup(
+        cleanup.objectKey,
+        cleanup.reason,
+        cleanup.deleteAfter,
+      );
+      return { file: clone(file), cleanup };
+    }
     if (file?.status !== "ready") {
       return null;
     }
@@ -214,18 +261,28 @@ class MemoryAdapter implements FileRecordStore {
       deletedAt: input.deletedAt,
     };
     this.records.set(file.id, deleted);
-    this.enqueueCleanup(file.objectKey, "file_deleted");
-    return clone(deleted);
+    const attempt = this.attemptForFile(file.id);
+    this.enqueueCleanup(
+      file.objectKey,
+      "file_deleted",
+      attempt.attempt.deleteAfter,
+    );
+    return {
+      file: clone(deleted),
+      cleanup: deletedCleanup(file.objectKey, attempt.attempt.deleteAfter),
+    };
   }
 
   async claimExpiredAttempts(input: {
     readonly now: IsoTimestamp;
+    readonly leaseExpiresAt: IsoTimestamp;
     readonly limit: number;
-  }): Promise<number> {
+  }): Promise<readonly ObjectCleanupClaim[]> {
     validateLimit(input.limit);
-    let count = 0;
+    validateLease(input.now, input.leaseExpiresAt);
+    const claims: ObjectCleanupClaim[] = [];
     for (const stored of this.attempts.values()) {
-      if (count === input.limit) {
+      if (claims.length === input.limit) {
         break;
       }
       if (
@@ -233,10 +290,14 @@ class MemoryAdapter implements FileRecordStore {
         compareTime(stored.attempt.expiresAt, input.now) <= 0
       ) {
         this.terminateActive(stored, "expired", input.now);
-        count += 1;
+        const job = this.cleanup.get(stored.attempt.objectKey);
+        if (job === undefined) {
+          throw new Error("Expired attempt has no cleanup job.");
+        }
+        claims.push(this.claimJob(job, input.leaseExpiresAt));
       }
     }
-    return count;
+    return clone(claims);
   }
 
   async claimObjectCleanup(input: {
@@ -245,6 +306,7 @@ class MemoryAdapter implements FileRecordStore {
     readonly limit: number;
   }): Promise<readonly ObjectCleanupClaim[]> {
     validateLimit(input.limit);
+    validateLease(input.now, input.leaseExpiresAt);
     const claims: ObjectCleanupClaim[] = [];
     for (const job of this.cleanup.values()) {
       if (claims.length === input.limit) {
@@ -256,15 +318,13 @@ class MemoryAdapter implements FileRecordStore {
       ) {
         continue;
       }
-      this.claimSequence += 1;
-      job.claimId = `cleanup-claim-${this.claimSequence}`;
-      job.leaseExpiresAt = input.leaseExpiresAt;
-      claims.push({
-        claimId: job.claimId,
-        objectKey: job.objectKey,
-        reason: job.reason,
-        leaseExpiresAt: job.leaseExpiresAt,
-      });
+      if (
+        job.sealedAt !== undefined &&
+        compareTime(job.deleteAfter, input.now) > 0
+      ) {
+        continue;
+      }
+      claims.push(this.claimJob(job, input.leaseExpiresAt));
     }
     return clone(claims);
   }
@@ -277,9 +337,30 @@ class MemoryAdapter implements FileRecordStore {
       if (
         job.claimId === input.claimId &&
         job.leaseExpiresAt !== undefined &&
-        compareTime(job.leaseExpiresAt, input.completedAt) > 0
+        compareTime(job.leaseExpiresAt, input.completedAt) > 0 &&
+        compareTime(job.deleteAfter, input.completedAt) <= 0
       ) {
         this.cleanup.delete(objectKey);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async deferObjectCleanup(input: {
+    readonly claimId: string;
+    readonly deferredAt: IsoTimestamp;
+  }): Promise<boolean> {
+    for (const job of this.cleanup.values()) {
+      if (
+        job.claimId === input.claimId &&
+        job.leaseExpiresAt !== undefined &&
+        compareTime(job.leaseExpiresAt, input.deferredAt) > 0 &&
+        compareTime(job.deleteAfter, input.deferredAt) > 0
+      ) {
+        job.sealedAt = input.deferredAt;
+        delete job.claimId;
+        delete job.leaseExpiresAt;
         return true;
       }
     }
@@ -307,6 +388,33 @@ class MemoryAdapter implements FileRecordStore {
     return clone(file);
   }
 
+  private attemptForFile(fileId: FileId): StoredAttempt {
+    const stored = [...this.attempts.values()].find(
+      ({ attempt }) => attempt.fileId === fileId,
+    );
+    if (stored === undefined) {
+      throw new Error("File record has no upload attempt.");
+    }
+    return stored;
+  }
+
+  private claimJob(
+    job: CleanupJob,
+    leaseExpiresAt: IsoTimestamp,
+  ): ObjectCleanupClaim {
+    this.claimSequence += 1;
+    job.claimId = `cleanup-claim-${this.claimSequence}`;
+    job.leaseExpiresAt = leaseExpiresAt;
+    return {
+      claimId: job.claimId,
+      objectKey: job.objectKey,
+      reason: job.reason,
+      deleteAfter: job.deleteAfter,
+      leaseExpiresAt,
+      ...(job.sealedAt === undefined ? {} : { sealedAt: job.sealedAt }),
+    };
+  }
+
   private terminateActive(
     stored: StoredAttempt,
     status: TerminalAttemptStatus,
@@ -324,22 +432,17 @@ class MemoryAdapter implements FileRecordStore {
       terminatedAt,
     });
     stored.status = status;
-    this.enqueueCleanup(
-      stored.attempt.objectKey,
-      status === "aborted"
-        ? "upload_aborted"
-        : status === "expired"
-          ? "upload_expired"
-          : "upload_failed",
-    );
+    const cleanup = cleanupTarget(stored.attempt, status);
+    this.enqueueCleanup(cleanup.objectKey, cleanup.reason, cleanup.deleteAfter);
   }
 
   private enqueueCleanup(
     objectKey: ObjectKey,
     reason: ObjectCleanupClaim["reason"],
+    deleteAfter: IsoTimestamp,
   ): void {
     if (!this.cleanup.has(objectKey)) {
-      this.cleanup.set(objectKey, { objectKey, reason });
+      this.cleanup.set(objectKey, { objectKey, reason, deleteAfter });
     }
   }
 }
@@ -435,6 +538,35 @@ function objectMatchesAttempt(
     attempt.expectedContentType === object.contentType &&
     attempt.expectedSize === object.size
   );
+}
+
+function cleanupTarget(
+  attempt: ActiveUploadAttempt,
+  status: TerminalAttemptStatus,
+): ObjectCleanupTarget {
+  return {
+    objectKey: attempt.objectKey,
+    reason:
+      status === "aborted"
+        ? "upload_aborted"
+        : status === "expired"
+          ? "upload_expired"
+          : "upload_failed",
+    deleteAfter: attempt.deleteAfter,
+  };
+}
+
+function deletedCleanup(
+  objectKey: ObjectKey,
+  deleteAfter: IsoTimestamp,
+): ObjectCleanupTarget {
+  return { objectKey, reason: "file_deleted", deleteAfter };
+}
+
+function validateLease(now: IsoTimestamp, leaseExpiresAt: IsoTimestamp): void {
+  if (compareTime(leaseExpiresAt, now) <= 0) {
+    throw new Error("Cleanup lease must expire after claim time.");
+  }
 }
 
 function compareTime(left: IsoTimestamp, right: IsoTimestamp): number {

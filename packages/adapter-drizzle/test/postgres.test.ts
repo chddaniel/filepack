@@ -95,21 +95,23 @@ describePostgres("native PostgreSQL concurrency", () => {
     const counts = await Promise.all([
       firstStore.claimExpiredAttempts({
         now: "2026-01-01T00:16:00.000Z",
+        leaseExpiresAt: "2026-01-01T00:17:00.000Z",
         limit: 1,
       }),
       secondStore.claimExpiredAttempts({
         now: "2026-01-01T00:16:00.000Z",
+        leaseExpiresAt: "2026-01-01T00:17:00.000Z",
         limit: 1,
       }),
     ]);
 
-    expect(counts[0] + counts[1]).toBe(1);
+    expect(counts[0].length + counts[1].length).toBe(1);
     await expect(
       firstStore.getAttemptForCompletion({
         attemptId: pair.attempt.id,
         ownerId: pair.attempt.ownerId,
       }),
-    ).resolves.toEqual({ state: "terminal", status: "expired" });
+    ).resolves.toMatchObject({ state: "terminal", status: "expired" });
   });
 
   it("converges concurrent deletion to one cleanup enqueue", async () => {
@@ -127,7 +129,22 @@ describePostgres("native PostgreSQL concurrency", () => {
       }),
     ]);
 
-    expect(deleted.filter((file) => file !== null)).toHaveLength(1);
+    expect(deleted).toEqual([
+      expect.objectContaining({
+        file: expect.objectContaining({ status: "deleted" }),
+        cleanup: expect.objectContaining({
+          objectKey: pair.attempt.objectKey,
+          deleteAfter: pair.attempt.deleteAfter,
+        }),
+      }),
+      expect.objectContaining({
+        file: expect.objectContaining({ status: "deleted" }),
+        cleanup: expect.objectContaining({
+          objectKey: pair.attempt.objectKey,
+          deleteAfter: pair.attempt.deleteAfter,
+        }),
+      }),
+    ]);
     await expect(
       firstStore.getReadyFile({ fileId: pair.file.id }),
     ).resolves.toBeNull();
@@ -158,9 +175,12 @@ describePostgres("native PostgreSQL concurrency", () => {
       expect(completion?.state).toBe("completed");
       expect(abort?.state).toBe("completed");
     } else {
-      expect(final).toEqual({ state: "terminal", status: "aborted" });
-      expect(completion).toEqual({ state: "terminal", status: "aborted" });
-      expect(abort).toEqual({ state: "terminated", status: "aborted" });
+      expect(final).toMatchObject({ state: "terminal", status: "aborted" });
+      expect(completion).toMatchObject({
+        state: "terminal",
+        status: "aborted",
+      });
+      expect(abort).toMatchObject({ state: "terminated", status: "aborted" });
     }
   });
 
@@ -189,6 +209,7 @@ describePostgres("native PostgreSQL concurrency", () => {
       complete(firstStore, pair),
       secondStore.claimExpiredAttempts({
         now: "2026-01-01T00:16:00.000Z",
+        leaseExpiresAt: "2026-01-01T00:17:00.000Z",
         limit: 1,
       }),
     ]);
@@ -199,11 +220,11 @@ describePostgres("native PostgreSQL concurrency", () => {
 
     if (final?.state === "completed") {
       expect(completion).toEqual(final);
-      expect(expiredCount).toBe(0);
+      expect(expiredCount).toHaveLength(0);
     } else {
-      expect(final).toEqual({ state: "terminal", status: "expired" });
+      expect(final).toMatchObject({ state: "terminal", status: "expired" });
       expect(completion).toEqual(final);
-      expect(expiredCount).toBe(1);
+      expect(expiredCount).toHaveLength(1);
     }
   });
 
@@ -237,11 +258,33 @@ describePostgres("native PostgreSQL concurrency", () => {
       }),
     ).resolves.toBe(false);
     await expect(
-      secondStore.completeObjectCleanup({
+      firstStore.deferObjectCleanup({
+        claimId: firstClaim?.claimId ?? "missing-first-claim",
+        deferredAt: "2026-01-01T00:04:30.000Z",
+      }),
+    ).resolves.toBe(false);
+    await expect(
+      secondStore.deferObjectCleanup({
         claimId: reclaimed?.claimId ?? "missing-reclaimed-claim",
-        completedAt: "2026-01-01T00:04:30.000Z",
+        deferredAt: "2026-01-01T00:04:30.000Z",
       }),
     ).resolves.toBe(true);
+    await expect(
+      firstStore.claimObjectCleanup({
+        now: "2026-01-02T00:00:00.000Z",
+        leaseExpiresAt: "2026-01-02T00:01:00.000Z",
+        limit: 1,
+      }),
+    ).resolves.toEqual([]);
+    const [due] = await secondStore.claimObjectCleanup({
+      now: "2026-01-08T00:16:00.000Z",
+      leaseExpiresAt: "2026-01-08T00:17:00.000Z",
+      limit: 1,
+    });
+    expect(due).toMatchObject({
+      objectKey: pair.attempt.objectKey,
+      sealedAt: "2026-01-01T00:04:30.000Z",
+    });
   });
 });
 
@@ -273,6 +316,7 @@ function makePair(suffix: string): {
       expectedSize: 1,
       createdAt: "2026-01-01T00:00:00.000Z",
       expiresAt: "2026-01-01T00:15:00.000Z",
+      deleteAfter: "2026-01-08T00:15:00.000Z",
     },
   };
 }

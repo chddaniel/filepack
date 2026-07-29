@@ -5,7 +5,12 @@
  * @module
  */
 
-export { migrationSql, migrationStatements } from "./migrations.js";
+export {
+  d028MigrationSql,
+  d028MigrationStatements,
+  migrationSql,
+  migrationStatements,
+} from "./migrations.js";
 export {
   filepackFiles,
   filepackObjectCleanup,

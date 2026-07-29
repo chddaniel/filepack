@@ -95,6 +95,9 @@ export interface ObjectStorage {
     readonly capability: string;
   }): Promise<DownloadBody | null>;
 
+  /** Replaces or creates an object with a trusted zero-byte terminal marker. */
+  sealObject(input: { readonly objectKey: ObjectKey }): Promise<void>;
+
   /** Deletes an object idempotently. */
   deleteObject(input: { readonly objectKey: ObjectKey }): Promise<void>;
 }
