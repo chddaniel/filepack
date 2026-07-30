@@ -1,6 +1,6 @@
 # ADR 0013 — v0 publishes seven focused packages
 
-- Status: accepted
+- Status: accepted; package list amended by ADR 0030
 - Date: 2026-07-28
 - Decision register: D-013
 

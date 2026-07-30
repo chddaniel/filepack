@@ -8,6 +8,8 @@
 export {
   d028MigrationSql,
   d028MigrationStatements,
+  d031MigrationSql,
+  d031MigrationStatements,
   migrationSql,
   migrationStatements,
 } from "./migrations.js";
@@ -16,5 +18,6 @@ export {
   filepackObjectCleanup,
   filepackRecordsSchema,
   filepackUploadAttempts,
+  filepackUploadParts,
 } from "./schema.js";
 export { drizzleAdapter, type DrizzlePgDatabase } from "./store.js";

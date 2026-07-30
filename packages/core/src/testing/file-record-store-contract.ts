@@ -32,7 +32,99 @@ export function fileRecordStoreContract(
     deleteRaceCase(options),
     cleanupLeaseCase(options),
     paginationCase(options),
+    multipartSessionCase(options),
+    multipartReceiptCase(options),
   ];
+}
+
+function multipartSessionCase(
+  options: FileRecordStoreContractOptions,
+): AdapterContractCase {
+  return {
+    name: "multipart session attachment has one durable race winner",
+    async run() {
+      const store = options.createStore();
+      const pair = makeMultipartPair("multipart-session", "owner-1");
+      await store.createPending(pair);
+      const [left, right] = await Promise.all([
+        store.attachMultipartSession({
+          attemptId: pair.attempt.id,
+          ownerId: pair.attempt.ownerId,
+          sessionId: "session-left",
+        }),
+        store.attachMultipartSession({
+          attemptId: pair.attempt.id,
+          ownerId: pair.attempt.ownerId,
+          sessionId: "session-right",
+        }),
+      ]);
+      assertContract(
+        left?.state === "active" && right?.state === "active",
+        "session race participants must observe an active attempt",
+      );
+      assertContract(
+        left.attempt.transferKind === "multipart" &&
+          right.attempt.transferKind === "multipart" &&
+          left.attempt.multipartSessionId === right.attempt.multipartSessionId,
+        "session race must converge on one provider session",
+      );
+      const terminated = await store.terminateAttempt({
+        attemptId: pair.attempt.id,
+        ownerId: pair.attempt.ownerId,
+        status: "aborted",
+        terminatedAt: "2026-01-01T00:01:00.000Z",
+      });
+      assertContract(
+        terminated?.state === "terminated" &&
+          terminated.cleanup.multipartSessionId ===
+            left.attempt.multipartSessionId,
+        "terminal cleanup must retain the winning multipart session",
+      );
+    },
+  };
+}
+
+function multipartReceiptCase(
+  options: FileRecordStoreContractOptions,
+): AdapterContractCase {
+  return {
+    name: "multipart receipts are durable, idempotent, ordered, and conflicting",
+    async run() {
+      const store = options.createStore();
+      const pair = makeMultipartPair("multipart-receipts", "owner-1");
+      await store.createPending(pair);
+      await store.attachMultipartSession({
+        attemptId: pair.attempt.id,
+        ownerId: pair.attempt.ownerId,
+        sessionId: "session-receipts",
+      });
+      const input = {
+        attemptId: pair.attempt.id,
+        ownerId: pair.attempt.ownerId,
+        parts: [
+          { partNumber: 2, etag: '"etag-2"' },
+          { partNumber: 1, etag: '"etag-1"' },
+        ],
+      } as const;
+      await store.recordMultipartParts(input);
+      const repeated = await store.recordMultipartParts(input);
+      assertContract(
+        repeated?.state === "active" &&
+          repeated.attempt.transferKind === "multipart" &&
+          repeated.attempt.completedParts.length === 2 &&
+          repeated.attempt.completedParts[0]?.partNumber === 1 &&
+          repeated.attempt.completedParts[1]?.partNumber === 2,
+        "receipt retry must preserve one ordered receipt per part",
+      );
+      await assertRejects(
+        store.recordMultipartParts({
+          ...input,
+          parts: [{ partNumber: 1, etag: '"different"' }],
+        }),
+        "same part with another ETag must conflict",
+      );
+    },
+  };
 }
 
 function linkedPendingCase(
@@ -617,6 +709,7 @@ function makePair(
       fileId: file.id,
       ownerId,
       status: "active",
+      transferKind: "single",
       objectKey: `objects/${suffix}`,
       expectedContentType: "text/plain",
       expectedSize: 1,
@@ -625,4 +718,36 @@ function makePair(
       deleteAfter: "2026-01-08T00:15:00.000Z",
     },
   };
+}
+
+function makeMultipartPair(
+  suffix: string,
+  ownerId: string,
+): {
+  readonly file: PendingFileRecord;
+  readonly attempt: ActiveUploadAttempt;
+} {
+  const pair = makePair(suffix, ownerId);
+  return {
+    file: pair.file,
+    attempt: {
+      ...pair.attempt,
+      transferKind: "multipart",
+      partSize: 5 * 1024 * 1024,
+      partCount: 2,
+      completedParts: [],
+    },
+  };
+}
+
+async function assertRejects(
+  operation: Promise<unknown>,
+  message: string,
+): Promise<void> {
+  try {
+    await operation;
+  } catch {
+    return;
+  }
+  throw new Error(`Adapter contract violation: ${message}`);
 }

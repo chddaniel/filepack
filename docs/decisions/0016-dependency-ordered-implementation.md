@@ -1,6 +1,6 @@
 # ADR 0016 — Implementation follows seven dependency-ordered milestones
 
-- Status: accepted
+- Status: accepted; remaining milestones amended by ADRs 0030 and 0031
 - Date: 2026-07-28
 - Decision register: D-016
 

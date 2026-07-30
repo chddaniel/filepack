@@ -1,6 +1,6 @@
 # ADR 0027 — M3 uses explicit local, S3, and R2 adapter factories
 
-- Status: accepted
+- Status: accepted; behavior amended by ADRs 0028, 0031, and 0033
 - Date: 2026-07-28
 - Decision register: D-027
 - Implements: D-004, D-007, D-013, D-015, and D-016
@@ -66,3 +66,7 @@ attachment disposition separately from fast fixture tests.
 D-028 adds trusted zero-byte terminal markers and settlement-aware cleanup.
 It does not change the adapter factories or shared S3-compatible topology
 chosen here.
+
+D-031 adds multipart behavior to both factories and keeps the shared
+S3-compatible topology. D-033 closes M5A with MinIO and real R2 evidence while
+moving credentialed AWS multipart verification to the M7 release gate.

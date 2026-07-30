@@ -1,8 +1,7 @@
 # Filepack API reference
 
-> Status: core contracts, record adapters, object-storage adapters, and Web
-> handler are implemented through D-029. M5 adds the browser client without
-> changing these direct lifecycle contracts.
+> Status: server contracts, record adapters, object-storage adapters, and Web
+> handler are implemented through D-032 M5A. M5B adds the browser client.
 
 ## Shared types
 
@@ -199,7 +198,7 @@ export interface FilepackFile {
 ## Upload attempts
 
 ```ts
-export interface ActiveUploadAttempt {
+interface ActiveUploadAttemptBase {
   readonly id: UploadAttemptId;
   readonly fileId: FileId;
   readonly ownerId: string;
@@ -212,8 +211,30 @@ export interface ActiveUploadAttempt {
   readonly deleteAfter: IsoTimestamp;
 }
 
+export interface SingleActiveUploadAttempt extends ActiveUploadAttemptBase {
+  readonly transferKind: "single";
+}
+
+export interface MultipartPartReceipt {
+  readonly partNumber: number;
+  readonly etag: string;
+}
+
+export interface MultipartActiveUploadAttempt extends ActiveUploadAttemptBase {
+  readonly transferKind: "multipart";
+  readonly partSize: number;
+  readonly partCount: number;
+  readonly multipartSessionId?: string;
+  readonly completedParts: readonly MultipartPartReceipt[];
+}
+
+export type ActiveUploadAttempt =
+  | SingleActiveUploadAttempt
+  | MultipartActiveUploadAttempt;
+
 export interface ObjectCleanupTarget {
   readonly objectKey: ObjectKey;
+  readonly multipartSessionId?: string;
   readonly reason:
     | "upload_failed"
     | "upload_aborted"
@@ -276,7 +297,24 @@ export interface DownloadBody {
   readonly contentType: string | null;
 }
 
+export type PreparedMultipartPart =
+  | {
+      readonly partNumber: number;
+      readonly kind: "direct";
+      readonly url: string;
+      readonly method: "PUT";
+      readonly headers: Readonly<Record<string, string>>;
+      readonly expiresAt: IsoTimestamp;
+    }
+  | {
+      readonly partNumber: number;
+      readonly kind: "handler";
+      readonly capability: string;
+      readonly expiresAt: IsoTimestamp;
+    };
+
 export interface ObjectStorage {
+  readonly multipart?: MultipartObjectStorage;
   prepareUpload(input: {
     readonly objectKey: ObjectKey;
     readonly contentType: string;
@@ -307,7 +345,53 @@ export interface ObjectStorage {
 
   deleteObject(input: { readonly objectKey: ObjectKey }): Promise<void>;
 }
+
+export interface MultipartObjectStorage {
+  createMultipartUpload(input: {
+    readonly objectKey: ObjectKey;
+    readonly contentType: string;
+  }): Promise<{ readonly sessionId: string }>;
+
+  prepareMultipartParts(input: {
+    readonly objectKey: ObjectKey;
+    readonly sessionId: string;
+    readonly parts: readonly {
+      readonly partNumber: number;
+      readonly expectedSize: number;
+    }[];
+    readonly expiresAt: IsoTimestamp;
+  }): Promise<readonly PreparedMultipartPart[]>;
+
+  writeMultipartPart(input: {
+    readonly capability: string;
+    readonly objectKey: ObjectKey;
+    readonly sessionId: string;
+    readonly partNumber: number;
+    readonly contentType: string;
+    readonly body: ReadableStream<Uint8Array>;
+  }): Promise<{ readonly etag: string }>;
+
+  completeMultipartUpload(input: {
+    readonly objectKey: ObjectKey;
+    readonly sessionId: string;
+    readonly parts: readonly MultipartPartReceipt[];
+  }): Promise<void>;
+
+  abortMultipartUpload(input: {
+    readonly objectKey: ObjectKey;
+    readonly sessionId: string;
+  }): Promise<void>;
+}
 ```
+
+`completeMultipartUpload` must throw non-retryable `UPLOAD_ATTEMPT_FAILED` for
+a terminal provider publication race. Core atomically fails the active attempt
+and settles its cleanup target. The S3-compatible adapter uses this signal for
+`409 ConditionalRequestConflict`. It handles `412 PreconditionFailed` by
+aborting the losing session, then returning for normal core inspection. An
+abort failure must propagate. If completion returns but inspection finds no
+object, core fails and settles the multipart attempt. Later completion calls
+retry only cleanup and return the durable terminal result.
 
 `writeObject` and `openDownload` accept capabilities, never client-selected
 keys. `sealObject` is a trusted server operation that replaces or creates the
@@ -338,9 +422,13 @@ export declare function localAdapter(
 ): ObjectStorage;
 ```
 
-Completed local objects persist across restarts. Upload and download
-capabilities are opaque, expiring, process-local values, so the adapter is
-development-only and supports one application process.
+Completed local objects and incomplete multipart sessions persist across
+restarts. Upload, part, and download capabilities are opaque, expiring,
+process-local values. A restarted process can prepare new targets for the
+remaining durable parts. The adapter is development-only and supports one
+application process. Completion retry verifies an exact existing final object
+from a durable pre-publication fingerprint before removing stale session data;
+it never replaces an unrelated object.
 
 AWS S3 and compatible services accept a host-configured SDK client:
 
@@ -394,7 +482,9 @@ export declare function r2Adapter(options: R2AdapterOptions): ObjectStorage;
 endpoint and region `auto`, then delegates to the same implementation as
 `s3Adapter`. EU and FedRAMP jurisdiction buckets use `s3Adapter` with a
 host-configured jurisdiction endpoint. Both direct factories sign
-`Content-Type`, `If-None-Match: *`, the object key, and expiry. They encode
+`Content-Type`, `If-None-Match: *`, the object key, and expiry. Multipart part
+targets sign the provider upload ID and part number. Multipart completion is a
+trusted server operation and conditionally creates the final key. They encode
 attachment disposition in signed GET URLs. See
 [`OBJECT_STORAGE.md`](./OBJECT_STORAGE.md) for provider and CORS setup.
 
@@ -426,6 +516,18 @@ export interface FileRecordStore {
   getActiveAttemptForTransfer(input: {
     readonly attemptId: UploadAttemptId;
   }): Promise<ActiveUploadAttempt | null>;
+
+  attachMultipartSession(input: {
+    readonly attemptId: UploadAttemptId;
+    readonly ownerId: string;
+    readonly sessionId: string;
+  }): Promise<AttemptForCompletion>;
+
+  recordMultipartParts(input: {
+    readonly attemptId: UploadAttemptId;
+    readonly ownerId: string;
+    readonly parts: readonly MultipartPartReceipt[];
+  }): Promise<AttemptForCompletion>;
 
   completeAttempt(input: {
     readonly attemptId: UploadAttemptId;
@@ -509,7 +611,10 @@ export interface FileRecordStore {
 ```
 
 Unknown and wrong-owner attempt lookups both return `null`. Completion and
-termination own atomic race resolution. Termination, expiry, and deletion
+termination own atomic race resolution. Multipart session attachment is a
+compare-and-set operation. Exactly one concurrent candidate wins. Receipt
+writes are atomic, sorted, and idempotent for the same ETag. A different ETag
+for a recorded part returns `UPLOAD_PART_CONFLICT`. Termination, expiry, and deletion
 atomically enqueue cleanup with a settlement deadline. Claims expose whether a
 trusted marker was already sealed. A worker uses `deferObjectCleanup` to
 persist that marker and release its exact lease generation until the deadline.
@@ -551,10 +656,11 @@ const records = drizzleAdapter(db);
 ```
 
 `@filepack/adapter-drizzle` exports `DrizzlePgDatabase`, `filepackFiles`,
-`filepackUploadAttempts`, `filepackObjectCleanup`, `filepackRecordsSchema`,
+`filepackUploadAttempts`, `filepackUploadParts`, `filepackObjectCleanup`, `filepackRecordsSchema`,
 `migrationStatements`, `migrationSql`, `d028MigrationStatements`, and
-`d028MigrationSql`. The D-028 exports are the additive migration for an
-existing M2 schema. The factory requires a
+`d028MigrationSql`, plus `d031MigrationStatements` and `d031MigrationSql`.
+The D-031 exports add multipart attempt fields, the part-receipt table, and
+cleanup session IDs to a D-028 schema. The factory requires a
 transaction-capable Drizzle PostgreSQL database configured with the exported
 schema. It never applies migrations. See [`RECORD_STORES.md`](./RECORD_STORES.md).
 
@@ -574,9 +680,32 @@ export interface FilepackConfig<TRouter extends FilepackRouter> {
   readonly uploadTargetTtlSeconds?: number;
   readonly downloadTargetTtlSeconds?: number;
   readonly cleanupSettlementSeconds?: number;
+  readonly multipart?: false | MultipartOptions;
 }
 
-export interface UploadTarget {
+export interface MultipartOptions {
+  readonly thresholdBytes?: number;
+  readonly partSizeBytes?: number;
+  readonly attemptTtlSeconds?: number;
+}
+
+export type UploadTarget =
+  | {
+      readonly kind: "single";
+      readonly url: string;
+      readonly method: "PUT";
+      readonly headers: Readonly<Record<string, string>>;
+      readonly expiresAt: IsoTimestamp;
+    }
+  | {
+      readonly kind: "multipart";
+      readonly partSize: number;
+      readonly partCount: number;
+      readonly expiresAt: IsoTimestamp;
+    };
+
+export interface UploadPartTarget {
+  readonly partNumber: number;
   readonly url: string;
   readonly method: "PUT";
   readonly headers: Readonly<Record<string, string>>;
@@ -593,9 +722,33 @@ export interface UploadPlan {
 Upload target lifetime defaults to 900 seconds. Download target lifetime
 defaults to 60 seconds. Cleanup settlement defaults to 604,800 seconds. A
 terminal marker remains at the object key until the upload target expiry plus
-this settlement window.
+this settlement window. Multipart defaults to a 100 MiB threshold, 8 MiB
+preferred part size, and 24-hour attempt lifetime. Set `multipart: false` to
+force single PUT. Each non-final part is 5 MiB to 5 GiB; the final part may be
+smaller. A transfer has at most 10,000 parts and 5 TiB total. Part prepare and
+record calls accept at most 16 parts.
 
 ```ts
+export type UploadStatus =
+  | {
+      readonly state: "active";
+      readonly fileId: FileId;
+      readonly attemptId: UploadAttemptId;
+      readonly expectedContentType: string;
+      readonly expectedSize: number;
+      readonly expiresAt: IsoTimestamp;
+      readonly transfer:
+        | { readonly kind: "single" }
+        | {
+            readonly kind: "multipart";
+            readonly partSize: number;
+            readonly partCount: number;
+            readonly completedPartNumbers: readonly number[];
+          };
+    }
+  | { readonly state: "completed"; readonly file: FilepackFile }
+  | { readonly state: "terminal"; readonly status: TerminalAttemptStatus };
+
 export interface FilepackApi<TRouter extends FilepackRouter> {
   handler(options: FilepackHandlerOptions): FilepackHandler;
 
@@ -605,6 +758,23 @@ export interface FilepackApi<TRouter extends FilepackRouter> {
     readonly routeInput: RouteInput<TRouter[TRoute]>;
     readonly files: readonly UploadFileDescriptor[];
   }): Promise<readonly UploadPlan[]>;
+
+  getUploadStatus(input: {
+    readonly actor: FilepackActor;
+    readonly attemptId: UploadAttemptId;
+  }): Promise<UploadStatus>;
+
+  prepareUploadParts(input: {
+    readonly actor: FilepackActor;
+    readonly attemptId: UploadAttemptId;
+    readonly partNumbers: readonly number[];
+  }): Promise<{ readonly targets: readonly UploadPartTarget[] }>;
+
+  recordUploadParts(input: {
+    readonly actor: FilepackActor;
+    readonly attemptId: UploadAttemptId;
+    readonly parts: readonly MultipartPartReceipt[];
+  }): Promise<UploadStatus>;
 
   completeUpload(input: {
     readonly actor: FilepackActor;
@@ -684,6 +854,7 @@ Handler-mode targets use these exact same-origin relative paths:
 
 ```text
 PUT {basePath}/uploads/{attemptId}/content
+PUT {basePath}/uploads/{attemptId}/parts/{partNumber}/content
 GET {basePath}/downloads/v1.{encodeURIComponent(capability)}
 ```
 

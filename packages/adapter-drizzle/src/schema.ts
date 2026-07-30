@@ -7,6 +7,7 @@ import {
   index,
   jsonb,
   pgTable,
+  primaryKey,
   text,
   timestamp,
   uniqueIndex,
@@ -106,6 +107,13 @@ export const filepackUploadAttempts = pgTable(
       mode: "string",
       withTimezone: true,
     }).notNull(),
+    transferKind: text("transfer_kind")
+      .$type<"single" | "multipart">()
+      .notNull()
+      .default("single"),
+    multipartSessionId: text("multipart_session_id"),
+    partSize: bigint("part_size", { mode: "number" }),
+    partCount: bigint("part_count", { mode: "number" }),
   },
   (table) => [
     foreignKey({
@@ -121,12 +129,52 @@ export const filepackUploadAttempts = pgTable(
       "filepack_upload_attempts_expected_size_check",
       sql`${table.expectedSize} >= 0`,
     ),
+    check(
+      "filepack_upload_attempts_transfer_check",
+      sql`(
+        (${table.transferKind} = 'single' AND ${table.multipartSessionId} IS NULL AND ${table.partSize} IS NULL AND ${table.partCount} IS NULL)
+        OR (${table.transferKind} = 'multipart' AND ${table.partSize} BETWEEN 5242880 AND 5368709120 AND ${table.partCount} BETWEEN 1 AND 10000)
+      )`,
+    ),
     uniqueIndex("filepack_upload_attempts_file_idx").on(table.fileId),
     uniqueIndex("filepack_upload_attempts_object_key_idx").on(table.objectKey),
     index("filepack_upload_attempts_expiry_idx").on(
       table.status,
       table.expiresAt,
       table.id,
+    ),
+  ],
+);
+
+/** Durable completed multipart part receipts. */
+export const filepackUploadParts = pgTable(
+  "filepack_upload_parts",
+  {
+    attemptId: text("attempt_id").notNull(),
+    partNumber: bigint("part_number", { mode: "number" }).notNull(),
+    etag: text("etag").notNull(),
+    createdAt: timestamp("created_at", {
+      mode: "string",
+      withTimezone: true,
+    }).notNull(),
+  },
+  (table) => [
+    primaryKey({
+      name: "filepack_upload_parts_pk",
+      columns: [table.attemptId, table.partNumber],
+    }),
+    foreignKey({
+      name: "filepack_upload_parts_attempt_fk",
+      columns: [table.attemptId],
+      foreignColumns: [filepackUploadAttempts.id],
+    }).onDelete("cascade"),
+    check(
+      "filepack_upload_parts_number_check",
+      sql`${table.partNumber} BETWEEN 1 AND 10000`,
+    ),
+    check(
+      "filepack_upload_parts_etag_check",
+      sql`char_length(${table.etag}) BETWEEN 1 AND 1024`,
     ),
   ],
 );
@@ -154,6 +202,7 @@ export const filepackObjectCleanup = pgTable(
       mode: "string",
       withTimezone: true,
     }),
+    multipartSessionId: text("multipart_session_id"),
     createdAt: timestamp("created_at", {
       mode: "string",
       withTimezone: true,
@@ -182,5 +231,6 @@ export const filepackObjectCleanup = pgTable(
 export const filepackRecordsSchema = {
   filepackFiles,
   filepackUploadAttempts,
+  filepackUploadParts,
   filepackObjectCleanup,
 };

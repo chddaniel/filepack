@@ -1,6 +1,6 @@
 # ADR 0028 — Terminal object markers settle late upload authority
 
-- Status: accepted
+- Status: accepted; multipart settlement amended by ADR 0031
 - Date: 2026-07-29
 - Decision register: D-028
 - Amends: D-003, D-004, D-007, D-011, D-019, D-020, D-026, and D-027

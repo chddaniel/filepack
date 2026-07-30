@@ -6,13 +6,17 @@ import {
 } from "./authorization.js";
 import type {
   ActiveUploadAttempt,
+  AttemptForCompletion,
   FileId,
   FilepackActor,
   FilepackFile,
   IsoTimestamp,
+  MultipartActiveUploadAttempt,
+  MultipartPartReceipt,
   ObjectCleanupTarget,
   PendingFileRecord,
   ReadyFileRecord,
+  SingleActiveUploadAttempt,
   TerminalAttemptStatus,
   UploadAttemptId,
   UploadFileDescriptor,
@@ -38,7 +42,11 @@ import {
   generateObjectKey,
   generateUploadAttemptId,
 } from "./ids.js";
-import type { ObjectStorage } from "./object-storage.js";
+import type {
+  MultipartObjectStorage,
+  ObjectStorage,
+  PreparedMultipartPart,
+} from "./object-storage.js";
 import {
   getRuntimeRoute,
   parseRouteInput,
@@ -52,6 +60,8 @@ import {
   normalizeBasePath,
   serializeDownloadTarget,
   serializeUploadTarget,
+  serializeUploadPartTarget,
+  type UploadPartTarget,
   type UploadTarget,
 } from "./targets.js";
 
@@ -62,6 +72,24 @@ const MAX_PAGE_LIMIT = 100;
 const DEFAULT_MAINTENANCE_LIMIT = 100;
 const DEFAULT_CLEANUP_LEASE_SECONDS = 60;
 const DEFAULT_CLEANUP_SETTLEMENT_SECONDS = 604_800;
+const DEFAULT_MULTIPART_THRESHOLD_BYTES = 100 * 1024 * 1024;
+const DEFAULT_MULTIPART_PART_SIZE_BYTES = 8 * 1024 * 1024;
+const DEFAULT_MULTIPART_ATTEMPT_TTL_SECONDS = 24 * 60 * 60;
+const MIN_MULTIPART_PART_SIZE_BYTES = 5 * 1024 * 1024;
+const MAX_MULTIPART_PART_SIZE_BYTES = 5 * 1024 * 1024 * 1024;
+const MAX_MULTIPART_PARTS = 10_000;
+const MAX_MULTIPART_SIZE_BYTES = 5 * 1024 * 1024 * 1024 * 1024;
+const MAX_PART_BATCH = 16;
+
+/** Server policy for selecting and sizing provider-native multipart transfer. */
+export interface MultipartOptions {
+  /** Minimum file size that selects multipart. Defaults to 100 MiB. */
+  readonly thresholdBytes?: number;
+  /** Preferred non-final part size. Defaults to 8 MiB. */
+  readonly partSizeBytes?: number;
+  /** Durable multipart attempt lifetime. Defaults to 24 hours. */
+  readonly attemptTtlSeconds?: number;
+}
 
 /** Dependencies and instance-level policy for a Filepack core API. */
 export interface FilepackConfig<TRouter extends FilepackRouter> {
@@ -81,6 +109,8 @@ export interface FilepackConfig<TRouter extends FilepackRouter> {
   readonly downloadTargetTtlSeconds?: number;
   /** Marker settlement window after upload expiry. Defaults to 604800. */
   readonly cleanupSettlementSeconds?: number;
+  /** Multipart policy, or `false` to keep every plan on single PUT. */
+  readonly multipart?: false | MultipartOptions;
 }
 
 /** Server-created record identity and short-lived object transfer target. */
@@ -92,6 +122,30 @@ export interface UploadPlan {
   /** Short-lived browser PUT target. */
   readonly target: UploadTarget;
 }
+
+/** Safe owner-scoped upload lifecycle projection. */
+export type UploadStatus =
+  | {
+      readonly state: "active";
+      readonly fileId: FileId;
+      readonly attemptId: UploadAttemptId;
+      readonly expectedContentType: string;
+      readonly expectedSize: number;
+      readonly expiresAt: IsoTimestamp;
+      readonly transfer:
+        | { readonly kind: "single" }
+        | {
+            readonly kind: "multipart";
+            readonly partSize: number;
+            readonly partCount: number;
+            readonly completedPartNumbers: readonly number[];
+          };
+    }
+  | { readonly state: "completed"; readonly file: FilepackFile }
+  | {
+      readonly state: "terminal";
+      readonly status: TerminalAttemptStatus;
+    };
 
 /** Framework-neutral direct server API for the Filepack file lifecycle. */
 export interface FilepackApi<TRouter extends FilepackRouter> {
@@ -105,6 +159,26 @@ export interface FilepackApi<TRouter extends FilepackRouter> {
     readonly routeInput: RouteInput<TRouter[TRoute]>;
     readonly files: readonly UploadFileDescriptor[];
   }): Promise<readonly UploadPlan[]>;
+
+  /** Returns safe owner-scoped upload state for recovery. */
+  getUploadStatus(input: {
+    readonly actor: FilepackActor;
+    readonly attemptId: UploadAttemptId;
+  }): Promise<UploadStatus>;
+
+  /** Creates short-lived browser targets for at most sixteen missing parts. */
+  prepareUploadParts(input: {
+    readonly actor: FilepackActor;
+    readonly attemptId: UploadAttemptId;
+    readonly partNumbers: readonly number[];
+  }): Promise<{ readonly targets: readonly UploadPartTarget[] }>;
+
+  /** Persists at most sixteen provider-issued part receipts idempotently. */
+  recordUploadParts(input: {
+    readonly actor: FilepackActor;
+    readonly attemptId: UploadAttemptId;
+    readonly parts: readonly MultipartPartReceipt[];
+  }): Promise<UploadStatus>;
 
   /** Verifies stored object properties and atomically readies a file. */
   completeUpload(input: {
@@ -189,6 +263,7 @@ export function createFilepack<const TRouter extends FilepackRouter>(
   const cleanupSettlement = validateNonNegativeInteger(
     config.cleanupSettlementSeconds ?? DEFAULT_CLEANUP_SETTLEMENT_SECONDS,
   );
+  const multipartPolicy = normalizeMultipartPolicy(config.multipart);
 
   const api: FilepackApi<TRouter> = {
     handler(options) {
@@ -219,7 +294,14 @@ export function createFilepack<const TRouter extends FilepackRouter>(
           const fileId = generateFileId();
           const attemptId = generateUploadAttemptId();
           const objectKey = generateObjectKey();
-          const expiresAt = addSeconds(now, uploadTtl);
+          const useMultipart =
+            multipartPolicy !== null &&
+            config.storage.multipart !== undefined &&
+            descriptor.size >= multipartPolicy.thresholdBytes;
+          const expiresAt = addSeconds(
+            now,
+            useMultipart ? multipartPolicy.attemptTtlSeconds : uploadTtl,
+          );
           const file: PendingFileRecord = {
             id: fileId,
             ownerId: input.actor.id,
@@ -232,36 +314,57 @@ export function createFilepack<const TRouter extends FilepackRouter>(
             createdAt: now,
             updatedAt: now,
           };
-          const attempt: ActiveUploadAttempt = {
-            id: attemptId,
-            fileId,
-            ownerId: input.actor.id,
-            status: "active",
-            objectKey,
-            expectedContentType: descriptor.type,
-            expectedSize: descriptor.size,
-            createdAt: now,
-            expiresAt,
-            deleteAfter: addSeconds(expiresAt, cleanupSettlement),
-          };
+          const commonAttempt: Omit<SingleActiveUploadAttempt, "transferKind"> =
+            {
+              id: attemptId,
+              fileId,
+              ownerId: input.actor.id,
+              status: "active",
+              objectKey,
+              expectedContentType: descriptor.type,
+              expectedSize: descriptor.size,
+              createdAt: now,
+              expiresAt,
+              deleteAfter: addSeconds(expiresAt, cleanupSettlement),
+            };
+          const attempt: ActiveUploadAttempt = useMultipart
+            ? createMultipartAttempt(
+                commonAttempt,
+                descriptor.size,
+                multipartPolicy.partSizeBytes,
+              )
+            : { ...commonAttempt, transferKind: "single" };
 
           await callRecordStore(() =>
             config.records.createPending({ file, attempt }),
           );
           createdAttempts.push(attemptId);
 
-          const prepared = await callStorage(() =>
-            config.storage.prepareUpload({
-              objectKey,
-              contentType: descriptor.type,
-              expiresAt,
-            }),
-          );
-          plans.push({
-            fileId,
-            attemptId,
-            target: serializeUploadTarget(prepared, attemptId, basePath),
-          });
+          if (attempt.transferKind === "multipart") {
+            plans.push({
+              fileId,
+              attemptId,
+              target: {
+                kind: "multipart",
+                partSize: attempt.partSize,
+                partCount: attempt.partCount,
+                expiresAt,
+              },
+            });
+          } else {
+            const prepared = await callStorage(() =>
+              config.storage.prepareUpload({
+                objectKey,
+                contentType: descriptor.type,
+                expiresAt,
+              }),
+            );
+            plans.push({
+              fileId,
+              attemptId,
+              target: serializeUploadTarget(prepared, attemptId, basePath),
+            });
+          }
         }
         return plans;
       } catch (cause) {
@@ -274,14 +377,117 @@ export function createFilepack<const TRouter extends FilepackRouter>(
               terminatedAt: nowIso(),
             });
             if (termination?.state === "terminated") {
-              await config.storage.sealObject({
-                objectKey: termination.cleanup.objectKey,
-              });
+              await settleCleanup(config.storage, termination.cleanup);
             }
           }),
         );
         throw normalizeOperationalError(cause);
       }
+    },
+
+    async getUploadStatus(input) {
+      validateActor(input.actor);
+      const lookup = await callRecordStore(() =>
+        config.records.getAttemptForCompletion({
+          attemptId: input.attemptId,
+          ownerId: input.actor.id,
+        }),
+      );
+      if (lookup === null) {
+        throw new FilepackError("UPLOAD_ATTEMPT_NOT_FOUND");
+      }
+      if (
+        lookup.state === "active" &&
+        Date.parse(lookup.attempt.expiresAt) <= Date.now()
+      ) {
+        const result = await callRecordStore(() =>
+          config.records.terminateAttempt({
+            attemptId: input.attemptId,
+            ownerId: input.actor.id,
+            status: "expired",
+            terminatedAt: nowIso(),
+          }),
+        );
+        if (result?.state === "terminated") {
+          await settleCleanup(config.storage, result.cleanup);
+          return { state: "terminal", status: result.status };
+        }
+        if (result?.state === "completed") {
+          return { state: "completed", file: toFilepackFile(result.file) };
+        }
+        throw new FilepackError("UPLOAD_ATTEMPT_NOT_FOUND");
+      }
+      return projectUploadStatus(lookup);
+    },
+
+    async prepareUploadParts(input) {
+      validateActor(input.actor);
+      const partNumbers = validatePartNumbers(input.partNumbers);
+      const multipart = requireMultipartStorage(config.storage);
+      let attempt = await requireActiveMultipartAttempt(
+        config.records,
+        config.storage,
+        input.attemptId,
+        input.actor.id,
+      );
+      attempt = await ensureMultipartSession(
+        config.records,
+        multipart,
+        attempt,
+        input.actor.id,
+      );
+      const completed = new Set(
+        attempt.completedParts.map((part) => part.partNumber),
+      );
+      const parts = partNumbers.map((partNumber) => {
+        if (partNumber > attempt.partCount || completed.has(partNumber)) {
+          throw new FilepackError("UPLOAD_PART_INVALID");
+        }
+        return {
+          partNumber,
+          expectedSize: expectedPartSize(attempt, partNumber),
+        };
+      });
+      const expiresAt = minTimestamp(
+        addSeconds(nowIso(), uploadTtl),
+        attempt.expiresAt,
+      );
+      const prepared = await callStorage(() =>
+        multipart.prepareMultipartParts({
+          objectKey: attempt.objectKey,
+          sessionId: requireMultipartSession(attempt),
+          parts,
+          expiresAt,
+        }),
+      );
+      validatePreparedParts(parts, prepared);
+      return {
+        targets: prepared.map((part) =>
+          serializeUploadPartTarget(part, input.attemptId, basePath),
+        ),
+      };
+    },
+
+    async recordUploadParts(input) {
+      validateActor(input.actor);
+      const parts = validatePartReceipts(input.parts);
+      await requireActiveMultipartAttempt(
+        config.records,
+        config.storage,
+        input.attemptId,
+        input.actor.id,
+      );
+      const result = await callRecordStore(() =>
+        config.records.recordMultipartParts({
+          attemptId: input.attemptId,
+          ownerId: input.actor.id,
+          parts,
+        }),
+      );
+      if (result === null) {
+        throw new FilepackError("UPLOAD_ATTEMPT_NOT_FOUND");
+      }
+      return projectUploadStatus(result);
     },
 
     async completeUpload(input) {
@@ -299,7 +505,7 @@ export function createFilepack<const TRouter extends FilepackRouter>(
         return toFilepackFile(lookup.file);
       }
       if (lookup.state === "terminal") {
-        await sealCleanup(config.storage, lookup.cleanup);
+        await settleCleanup(config.storage, lookup.cleanup);
         throw terminalAttemptError(lookup.status);
       }
 
@@ -317,15 +523,79 @@ export function createFilepack<const TRouter extends FilepackRouter>(
           return toFilepackFile(termination.file);
         }
         if (termination?.state === "terminated") {
-          await sealCleanup(config.storage, termination.cleanup);
+          await settleCleanup(config.storage, termination.cleanup);
         }
         throw new FilepackError("UPLOAD_ATTEMPT_EXPIRED");
+      }
+
+      if (lookup.attempt.transferKind === "multipart") {
+        const multipart = requireMultipartStorage(config.storage);
+        const sessionId = requireMultipartSession(lookup.attempt);
+        if (lookup.attempt.completedParts.length !== lookup.attempt.partCount) {
+          throw new FilepackError("OBJECT_NOT_READY");
+        }
+        const parts = [...lookup.attempt.completedParts].sort(
+          (left, right) => left.partNumber - right.partNumber,
+        );
+        if (parts.some((part, index) => part.partNumber !== index + 1)) {
+          throw new FilepackError("OBJECT_NOT_READY");
+        }
+        try {
+          await callStorage(() =>
+            multipart.completeMultipartUpload({
+              objectKey: lookup.attempt.objectKey,
+              sessionId,
+              parts,
+            }),
+          );
+        } catch (cause) {
+          if (
+            !isFilepackError(cause) ||
+            cause.code !== "UPLOAD_ATTEMPT_FAILED"
+          ) {
+            throw cause;
+          }
+          const termination = await callRecordStore(() =>
+            config.records.terminateAttempt({
+              attemptId: input.attemptId,
+              ownerId: input.actor.id,
+              status: "failed",
+              terminatedAt: now,
+            }),
+          );
+          if (termination === null) {
+            throw new FilepackError("UPLOAD_ATTEMPT_NOT_FOUND");
+          }
+          if (termination.state === "completed") {
+            return toFilepackFile(termination.file);
+          }
+          await settleCleanup(config.storage, termination.cleanup);
+          throw terminalAttemptError(termination.status);
+        }
       }
 
       const inspected = await callStorage(() =>
         config.storage.inspectObject({ objectKey: lookup.attempt.objectKey }),
       );
       if (inspected === null) {
+        if (lookup.attempt.transferKind === "multipart") {
+          const termination = await callRecordStore(() =>
+            config.records.terminateAttempt({
+              attemptId: input.attemptId,
+              ownerId: input.actor.id,
+              status: "failed",
+              terminatedAt: now,
+            }),
+          );
+          if (termination === null) {
+            throw new FilepackError("UPLOAD_ATTEMPT_NOT_FOUND");
+          }
+          if (termination.state === "completed") {
+            return toFilepackFile(termination.file);
+          }
+          await settleCleanup(config.storage, termination.cleanup);
+          throw terminalAttemptError(termination.status);
+        }
         throw new FilepackError("OBJECT_NOT_READY");
       }
       const contentType =
@@ -348,7 +618,7 @@ export function createFilepack<const TRouter extends FilepackRouter>(
           return toFilepackFile(termination.file);
         }
         if (termination?.state === "terminated") {
-          await sealCleanup(config.storage, termination.cleanup);
+          await settleCleanup(config.storage, termination.cleanup);
         }
         throw new FilepackError("OBJECT_MISMATCH");
       }
@@ -369,7 +639,7 @@ export function createFilepack<const TRouter extends FilepackRouter>(
         throw new FilepackError("UPLOAD_ATTEMPT_NOT_FOUND");
       }
       if (completion.state === "terminal") {
-        await sealCleanup(config.storage, completion.cleanup);
+        await settleCleanup(config.storage, completion.cleanup);
         throw terminalAttemptError(completion.status);
       }
       return toFilepackFile(completion.file);
@@ -391,7 +661,7 @@ export function createFilepack<const TRouter extends FilepackRouter>(
       if (result.state === "completed") {
         throw new FilepackError("UPLOAD_CONFLICT");
       }
-      await sealCleanup(config.storage, result.cleanup);
+      await settleCleanup(config.storage, result.cleanup);
       if (result.status !== "aborted") {
         throw terminalAttemptError(result.status);
       }
@@ -466,7 +736,7 @@ export function createFilepack<const TRouter extends FilepackRouter>(
         }),
       );
       if (deletion !== null) {
-        await sealCleanup(config.storage, deletion.cleanup);
+        await settleCleanup(config.storage, deletion.cleanup);
       }
       return { status: "deleted" };
     },
@@ -551,10 +821,20 @@ async function getReadyFile(
   return file;
 }
 
-async function sealCleanup(
+async function settleCleanup(
   storage: ObjectStorage,
   cleanup: ObjectCleanupTarget,
 ): Promise<void> {
+  if (cleanup.multipartSessionId !== undefined) {
+    const multipart = requireMultipartStorage(storage);
+    const sessionId = cleanup.multipartSessionId;
+    await callStorage(() =>
+      multipart.abortMultipartUpload({
+        objectKey: cleanup.objectKey,
+        sessionId,
+      }),
+    );
+  }
   await callStorage(() => storage.sealObject({ objectKey: cleanup.objectKey }));
   if (Date.parse(nowIso()) >= Date.parse(cleanup.deleteAfter)) {
     await callStorage(() =>
@@ -580,6 +860,13 @@ async function processCleanupClaims(
   for (const claim of claims) {
     try {
       if (claim.sealedAt === undefined) {
+        if (claim.multipartSessionId !== undefined) {
+          const multipart = requireMultipartStorage(storage);
+          await multipart.abortMultipartUpload({
+            objectKey: claim.objectKey,
+            sessionId: claim.multipartSessionId,
+          });
+        }
         await storage.sealObject({ objectKey: claim.objectKey });
         sealed += 1;
         const sealedAt = nowIso();
@@ -679,4 +966,308 @@ function validateMaintenanceLimit(value: number): number {
     throw new FilepackError("INVALID_CONFIGURATION");
   }
   return value;
+}
+
+function normalizeMultipartPolicy(
+  value: false | MultipartOptions | undefined,
+): {
+  readonly thresholdBytes: number;
+  readonly partSizeBytes: number;
+  readonly attemptTtlSeconds: number;
+} | null {
+  if (value === false) {
+    return null;
+  }
+  if (value !== undefined && (typeof value !== "object" || value === null)) {
+    throw new FilepackError("INVALID_CONFIGURATION");
+  }
+  const thresholdBytes = validatePositiveInteger(
+    value?.thresholdBytes ?? DEFAULT_MULTIPART_THRESHOLD_BYTES,
+  );
+  const partSizeBytes = validatePositiveInteger(
+    value?.partSizeBytes ?? DEFAULT_MULTIPART_PART_SIZE_BYTES,
+  );
+  const attemptTtlSeconds = validatePositiveInteger(
+    value?.attemptTtlSeconds ?? DEFAULT_MULTIPART_ATTEMPT_TTL_SECONDS,
+  );
+  if (
+    partSizeBytes < MIN_MULTIPART_PART_SIZE_BYTES ||
+    partSizeBytes > MAX_MULTIPART_PART_SIZE_BYTES
+  ) {
+    throw new FilepackError("INVALID_CONFIGURATION");
+  }
+  return { thresholdBytes, partSizeBytes, attemptTtlSeconds };
+}
+
+function createMultipartAttempt(
+  common: Omit<ActiveUploadAttempt, "transferKind">,
+  size: number,
+  preferredPartSize: number,
+): MultipartActiveUploadAttempt {
+  if (size > MAX_MULTIPART_SIZE_BYTES) {
+    throw new FilepackError("FILE_TOO_LARGE");
+  }
+  const minimumForCount = Math.ceil(size / MAX_MULTIPART_PARTS);
+  const partSize = Math.max(preferredPartSize, minimumForCount);
+  if (partSize > MAX_MULTIPART_PART_SIZE_BYTES) {
+    throw new FilepackError("FILE_TOO_LARGE");
+  }
+  const partCount = Math.ceil(size / partSize);
+  if (partCount < 1 || partCount > MAX_MULTIPART_PARTS) {
+    throw new FilepackError("FILE_TOO_LARGE");
+  }
+  return {
+    ...common,
+    transferKind: "multipart",
+    partSize,
+    partCount,
+    completedParts: [],
+  };
+}
+
+function projectUploadStatus(
+  lookup: Exclude<AttemptForCompletion, null>,
+): UploadStatus {
+  if (lookup.state === "completed") {
+    return { state: "completed", file: toFilepackFile(lookup.file) };
+  }
+  if (lookup.state === "terminal") {
+    return { state: "terminal", status: lookup.status };
+  }
+  const attempt = lookup.attempt;
+  return {
+    state: "active",
+    fileId: attempt.fileId,
+    attemptId: attempt.id,
+    expectedContentType: attempt.expectedContentType,
+    expectedSize: attempt.expectedSize,
+    expiresAt: attempt.expiresAt,
+    transfer:
+      attempt.transferKind === "single"
+        ? { kind: "single" }
+        : {
+            kind: "multipart",
+            partSize: attempt.partSize,
+            partCount: attempt.partCount,
+            completedPartNumbers: attempt.completedParts.map(
+              (part) => part.partNumber,
+            ),
+          },
+  };
+}
+
+function requireMultipartStorage(
+  storage: ObjectStorage,
+): MultipartObjectStorage {
+  if (storage.multipart === undefined) {
+    throw new FilepackError("UPLOAD_CONFLICT");
+  }
+  return storage.multipart;
+}
+
+async function requireActiveMultipartAttempt(
+  records: FileRecordStore,
+  storage: ObjectStorage,
+  attemptId: UploadAttemptId,
+  ownerId: string,
+): Promise<MultipartActiveUploadAttempt> {
+  const lookup = await callRecordStore(() =>
+    records.getAttemptForCompletion({ attemptId, ownerId }),
+  );
+  if (lookup === null) {
+    throw new FilepackError("UPLOAD_ATTEMPT_NOT_FOUND");
+  }
+  if (lookup.state === "completed") {
+    throw new FilepackError("UPLOAD_CONFLICT");
+  }
+  if (lookup.state === "terminal") {
+    await settleCleanup(storage, lookup.cleanup);
+    throw terminalAttemptError(lookup.status);
+  }
+  if (Date.parse(lookup.attempt.expiresAt) <= Date.now()) {
+    const result = await callRecordStore(() =>
+      records.terminateAttempt({
+        attemptId,
+        ownerId,
+        status: "expired",
+        terminatedAt: nowIso(),
+      }),
+    );
+    if (result?.state === "terminated") {
+      await settleCleanup(storage, result.cleanup);
+    }
+    throw new FilepackError("UPLOAD_ATTEMPT_EXPIRED");
+  }
+  if (lookup.attempt.transferKind !== "multipart") {
+    throw new FilepackError("UPLOAD_CONFLICT");
+  }
+  return lookup.attempt;
+}
+
+async function ensureMultipartSession(
+  records: FileRecordStore,
+  storage: MultipartObjectStorage,
+  attempt: MultipartActiveUploadAttempt,
+  ownerId: string,
+): Promise<MultipartActiveUploadAttempt> {
+  if (attempt.multipartSessionId !== undefined) {
+    return attempt;
+  }
+  const candidate = await callStorage(() =>
+    storage.createMultipartUpload({
+      objectKey: attempt.objectKey,
+      contentType: attempt.expectedContentType,
+    }),
+  );
+  if (candidate.sessionId.length === 0) {
+    throw new FilepackError("STORAGE_UNAVAILABLE");
+  }
+  let attached: AttemptForCompletion;
+  try {
+    attached = await callRecordStore(() =>
+      records.attachMultipartSession({
+        attemptId: attempt.id,
+        ownerId,
+        sessionId: candidate.sessionId,
+      }),
+    );
+  } catch (cause) {
+    await storage
+      .abortMultipartUpload({
+        objectKey: attempt.objectKey,
+        sessionId: candidate.sessionId,
+      })
+      .catch(() => undefined);
+    throw cause;
+  }
+  const winnerSessionId =
+    attached?.state === "active" &&
+    attached.attempt.transferKind === "multipart"
+      ? attached.attempt.multipartSessionId
+      : undefined;
+  if (winnerSessionId !== candidate.sessionId) {
+    await callStorage(() =>
+      storage.abortMultipartUpload({
+        objectKey: attempt.objectKey,
+        sessionId: candidate.sessionId,
+      }),
+    );
+  }
+  if (attached === null) {
+    throw new FilepackError("UPLOAD_ATTEMPT_NOT_FOUND");
+  }
+  if (attached.state === "completed") {
+    throw new FilepackError("UPLOAD_CONFLICT");
+  }
+  if (attached.state === "terminal") {
+    throw terminalAttemptError(attached.status);
+  }
+  if (
+    attached.attempt.transferKind !== "multipart" ||
+    attached.attempt.multipartSessionId === undefined
+  ) {
+    throw new FilepackError("UPLOAD_CONFLICT");
+  }
+  return attached.attempt;
+}
+
+function requireMultipartSession(
+  attempt: MultipartActiveUploadAttempt,
+): string {
+  if (attempt.multipartSessionId === undefined) {
+    throw new FilepackError("OBJECT_NOT_READY");
+  }
+  return attempt.multipartSessionId;
+}
+
+function validatePartNumbers(value: readonly number[]): readonly number[] {
+  if (
+    !Array.isArray(value) ||
+    value.length === 0 ||
+    value.length > MAX_PART_BATCH
+  ) {
+    throw new FilepackError("UPLOAD_PART_INVALID");
+  }
+  const unique = new Set<number>();
+  for (let index = 0; index < value.length; index += 1) {
+    if (!Object.hasOwn(value, index)) {
+      throw new FilepackError("UPLOAD_PART_INVALID");
+    }
+    const partNumber: unknown = value[index];
+    if (
+      typeof partNumber !== "number" ||
+      !Number.isSafeInteger(partNumber) ||
+      partNumber < 1 ||
+      partNumber > MAX_MULTIPART_PARTS ||
+      unique.has(partNumber)
+    ) {
+      throw new FilepackError("UPLOAD_PART_INVALID");
+    }
+    unique.add(partNumber);
+  }
+  return [...unique];
+}
+
+function validatePartReceipts(
+  value: readonly MultipartPartReceipt[],
+): readonly MultipartPartReceipt[] {
+  if (
+    !Array.isArray(value) ||
+    value.length === 0 ||
+    value.length > MAX_PART_BATCH
+  ) {
+    throw new FilepackError("UPLOAD_PART_INVALID");
+  }
+  const parts: MultipartPartReceipt[] = [];
+  const partNumbers: number[] = [];
+  for (let index = 0; index < value.length; index += 1) {
+    if (!Object.hasOwn(value, index)) {
+      throw new FilepackError("UPLOAD_PART_INVALID");
+    }
+    const part: unknown = value[index];
+    if (
+      typeof part !== "object" ||
+      part === null ||
+      !("partNumber" in part) ||
+      !("etag" in part) ||
+      typeof part.partNumber !== "number" ||
+      typeof part.etag !== "string" ||
+      part.etag.length === 0 ||
+      part.etag.length > 1_024 ||
+      /[^\u0020-\u007E]/u.test(part.etag)
+    ) {
+      throw new FilepackError("UPLOAD_PART_INVALID");
+    }
+    partNumbers.push(part.partNumber);
+    parts.push({ partNumber: part.partNumber, etag: part.etag });
+  }
+  validatePartNumbers(partNumbers);
+  return parts;
+}
+
+function expectedPartSize(
+  attempt: MultipartActiveUploadAttempt,
+  partNumber: number,
+): number {
+  return partNumber === attempt.partCount
+    ? attempt.expectedSize - attempt.partSize * (attempt.partCount - 1)
+    : attempt.partSize;
+}
+
+function validatePreparedParts(
+  expected: readonly { readonly partNumber: number }[],
+  prepared: readonly PreparedMultipartPart[],
+): void {
+  if (
+    prepared.length !== expected.length ||
+    prepared.some(
+      (part, index) => part.partNumber !== expected[index]?.partNumber,
+    )
+  ) {
+    throw new FilepackError("STORAGE_UNAVAILABLE");
+  }
+}
+
+function minTimestamp(left: IsoTimestamp, right: IsoTimestamp): IsoTimestamp {
+  return Date.parse(left) <= Date.parse(right) ? left : right;
 }

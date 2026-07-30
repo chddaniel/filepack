@@ -45,6 +45,8 @@ const ERROR_STATUS: Readonly<Record<FilepackErrorCode, number>> = {
   UPLOAD_ATTEMPT_FAILED: 409,
   UPLOAD_ATTEMPT_EXPIRED: 410,
   UPLOAD_CONFLICT: 409,
+  UPLOAD_PART_INVALID: 400,
+  UPLOAD_PART_CONFLICT: 409,
   OBJECT_NOT_READY: 409,
   OBJECT_MISMATCH: 422,
   DOWNLOAD_UNAVAILABLE: 404,
@@ -99,6 +101,14 @@ interface UploadPlanRequest {
 type MatchedRoute =
   | { readonly kind: "createPlans" }
   | { readonly kind: "uploadContent"; readonly attemptId: string }
+  | { readonly kind: "uploadStatus"; readonly attemptId: string }
+  | { readonly kind: "prepareParts"; readonly attemptId: string }
+  | { readonly kind: "recordParts"; readonly attemptId: string }
+  | {
+      readonly kind: "uploadPartContent";
+      readonly attemptId: string;
+      readonly partNumber: number;
+    }
   | { readonly kind: "complete"; readonly attemptId: string }
   | { readonly kind: "abort"; readonly attemptId: string }
   | { readonly kind: "listFiles" }
@@ -169,6 +179,15 @@ async function dispatchRequest<TRouter extends FilepackRouter>(
       matched.attemptId,
     );
   }
+  if (matched.kind === "uploadPartContent") {
+    return putUploadPartContent(
+      context.records,
+      context.storage,
+      request,
+      matched.attemptId,
+      matched.partNumber,
+    );
+  }
   if (matched.kind === "downloadContent") {
     return getDownloadContent(context.storage, matched.capability);
   }
@@ -182,7 +201,9 @@ async function dispatchControlRoute<TRouter extends FilepackRouter>(
   actor: FilepackActor,
   matched: Exclude<
     MatchedRoute,
-    { readonly kind: "uploadContent" | "downloadContent" }
+    {
+      readonly kind: "uploadContent" | "uploadPartContent" | "downloadContent";
+    }
   >,
   searchParams: URLSearchParams,
   request: Request,
@@ -193,6 +214,34 @@ async function dispatchControlRoute<TRouter extends FilepackRouter>(
       const body = await parseUploadPlanRequest(request);
       const plans = await createPlans(api, actor, body);
       return jsonResponse({ plans }, 201);
+    }
+    case "uploadStatus": {
+      rejectOperationBody(request);
+      const upload = await api.getUploadStatus({
+        actor,
+        attemptId: matched.attemptId,
+      });
+      return jsonResponse({ upload }, 200);
+    }
+    case "prepareParts": {
+      requireJsonContentType(request);
+      const partNumbers = await parsePreparePartsRequest(request);
+      const result = await api.prepareUploadParts({
+        actor,
+        attemptId: matched.attemptId,
+        partNumbers,
+      });
+      return jsonResponse(result, 200);
+    }
+    case "recordParts": {
+      requireJsonContentType(request);
+      const parts = await parseRecordPartsRequest(request);
+      const upload = await api.recordUploadParts({
+        actor,
+        attemptId: matched.attemptId,
+        parts,
+      });
+      return jsonResponse({ upload }, 200);
     }
     case "complete": {
       requireEmptyJsonRequest(request);
@@ -315,6 +364,53 @@ async function putUploadContent(
   return new Response(null, { status: 204 });
 }
 
+async function putUploadPartContent(
+  records: FileRecordStore,
+  storage: ObjectStorage,
+  request: Request,
+  attemptId: string,
+  partNumber: number,
+): Promise<Response> {
+  const attempt = await getActiveAttempt(records, attemptId);
+  if (
+    attempt === null ||
+    attempt.transferKind !== "multipart" ||
+    attempt.multipartSessionId === undefined ||
+    partNumber > attempt.partCount ||
+    Date.parse(attempt.expiresAt) <= Date.now()
+  ) {
+    throw new FilepackError("UPLOAD_ATTEMPT_NOT_FOUND");
+  }
+  const capability = request.headers.get(UPLOAD_CAPABILITY_HEADER);
+  const contentType = request.headers.get("content-type");
+  if (
+    capability === null ||
+    capability.length === 0 ||
+    contentType !== attempt.expectedContentType ||
+    request.body === null ||
+    storage.multipart === undefined
+  ) {
+    throw new FilepackError("INVALID_REQUEST");
+  }
+  let result: { readonly etag: string };
+  try {
+    result = await storage.multipart.writeMultipartPart({
+      capability,
+      objectKey: attempt.objectKey,
+      sessionId: attempt.multipartSessionId,
+      partNumber,
+      contentType: attempt.expectedContentType,
+      body: request.body,
+    });
+  } catch (cause) {
+    throw asStorageError(cause);
+  }
+  if (result.etag.length === 0 || /[\r\n]/u.test(result.etag)) {
+    throw new FilepackError("STORAGE_UNAVAILABLE");
+  }
+  return new Response(null, { status: 204, headers: { etag: result.etag } });
+}
+
 async function getActiveAttempt(
   records: FileRecordStore,
   attemptId: string,
@@ -428,10 +524,36 @@ function matchDownloadRoute(
 }
 
 function matchUploadRoute(segments: readonly string[]): MatchedRoute | null {
-  if (segments.length !== 3 || segments[0] !== "uploads") {
+  if (segments[0] !== "uploads") {
     return null;
   }
   const attemptId = requireId(segments[1]);
+  if (segments.length === 2) {
+    return { kind: "uploadStatus", attemptId };
+  }
+  if (
+    segments.length === 5 &&
+    segments[2] === "parts" &&
+    segments[4] === "content"
+  ) {
+    return {
+      kind: "uploadPartContent",
+      attemptId,
+      partNumber: parsePartNumber(segments[3]),
+    };
+  }
+  if (segments.length === 4 && segments[2] === "parts") {
+    if (segments[3] === "prepare") {
+      return { kind: "prepareParts", attemptId };
+    }
+    if (segments[3] === "record") {
+      return { kind: "recordParts", attemptId };
+    }
+    return null;
+  }
+  if (segments.length !== 3) {
+    return null;
+  }
   switch (segments[2]) {
     case "content":
       return { kind: "uploadContent", attemptId };
@@ -550,16 +672,31 @@ function allowedMethods(route: MatchedRoute): readonly string[] {
     case "createPlans":
     case "complete":
     case "abort":
+    case "prepareParts":
+    case "recordParts":
     case "prepareDownload":
       return ["POST"];
     case "uploadContent":
+    case "uploadPartContent":
       return ["PUT"];
+    case "uploadStatus":
     case "listFiles":
     case "downloadContent":
       return ["GET"];
     case "file":
       return ["GET", "DELETE"];
   }
+}
+
+function parsePartNumber(value: string | undefined): number {
+  if (value === undefined || !/^[1-9][0-9]*$/u.test(value)) {
+    throw new FilepackError("UPLOAD_PART_INVALID");
+  }
+  const partNumber = Number(value);
+  if (!Number.isSafeInteger(partNumber) || partNumber > 10_000) {
+    throw new FilepackError("UPLOAD_PART_INVALID");
+  }
+  return partNumber;
 }
 
 class MethodNotAllowedError extends FilepackError {
@@ -615,6 +752,46 @@ async function parseUploadPlanRequest(
     routeInput: value.routeInput,
     files: value.files as readonly UploadFileDescriptor[],
   };
+}
+
+async function parsePreparePartsRequest(
+  request: Request,
+): Promise<readonly number[]> {
+  const value = await readJson(request);
+  if (
+    !isObject(value) ||
+    Object.keys(value).some((key) => key !== "partNumbers") ||
+    !Array.isArray(value.partNumbers)
+  ) {
+    throw new FilepackError("INVALID_REQUEST");
+  }
+  return value.partNumbers as readonly number[];
+}
+
+async function parseRecordPartsRequest(
+  request: Request,
+): Promise<readonly { readonly partNumber: number; readonly etag: string }[]> {
+  const value = await readJson(request);
+  if (
+    !isObject(value) ||
+    Object.keys(value).some((key) => key !== "parts") ||
+    !Array.isArray(value.parts) ||
+    value.parts.some(
+      (part) =>
+        !isObject(part) ||
+        Object.keys(part).some(
+          (key) => key !== "partNumber" && key !== "etag",
+        ) ||
+        typeof part.partNumber !== "number" ||
+        typeof part.etag !== "string",
+    )
+  ) {
+    throw new FilepackError("INVALID_REQUEST");
+  }
+  return value.parts as readonly {
+    readonly partNumber: number;
+    readonly etag: string;
+  }[];
 }
 
 async function readJson(request: Request): Promise<unknown> {

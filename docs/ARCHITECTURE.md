@@ -3,7 +3,9 @@
 > Status: approved v0 target architecture. M1 implements the direct core
 > lifecycle and adapter contracts. M2 implements memory and Drizzle/PostgreSQL
 > record stores. M3 implements local, S3, and R2 object storage through D-028.
-> M4 implements the Web handler through D-029.
+> M4 implements the Web handler through D-029. D-030 moves Chatpack
+> integration out of Filepack. M5A implements the D-031 server-side multipart
+> resumability foundation and D-032 conditional conflict settlement.
 
 ## Vision
 
@@ -17,15 +19,15 @@ application and the storage provider it already uses.
 
 ## Approved v0 product boundary
 
-D-001 approves a minimal secure file lifecycle: single-request uploads,
-stable private file records, metadata retrieval, owner-scoped paginated
-listing, authorized download targets, idempotent deletion, expiring upload
-attempts, and an optional Chatpack bridge.
+D-001, as amended by D-030 through D-032, approves a minimal secure file lifecycle:
+single-request and provider-native multipart uploads, stable private file
+records, metadata retrieval, owner-scoped paginated listing, authorized
+download targets, idempotent deletion, and expiring upload attempts.
 
 Public files, replacement, ownership transfer, folders, search, media UI,
-scanning, transformations, remote imports, multipart, and resumability are
-outside v0. Their later inclusion needs a new decision; they are not implicit
-roadmap commitments.
+scanning, transformations, remote imports, tus, arbitrary byte-offset resume,
+browser file persistence, and cross-device resume are outside v0. Their later
+inclusion needs a new decision; they are not implicit roadmap commitments.
 
 ## Principles
 
@@ -43,7 +45,7 @@ Browser            Filepack server            Object storage
    |                      |                          |
    | request upload      |                          |
    |-------------------->| authenticate + validate |
-   |<--------------------| signed upload target     |
+   |<--------------------| upload plan              |
    |------------------------------------------------>|
    | upload complete     |                          |
    |-------------------->| verify object            |
@@ -99,11 +101,13 @@ maintenance operations.
 
 Uploads `File` or `Blob` values and reports progress, completion, cancellation,
 and errors. Control requests use `fetch`; upload transport uses XHR for
-portable progress events. Production targets are create-only signed PUTs;
-local development targets are temporary handler PUTs with the same public
-target shape. It is a separate browser-only headless package. It owns typed
-uploads through type-only router inference, progress, `AbortSignal`
-cancellation, safe retry, bounded multi-file concurrency, and per-file
+portable progress events. Small production targets are create-only signed
+PUTs. Multipart production plans use short-lived signed part targets and
+server-owned final completion. Local development transfers bytes through
+temporary handler targets with the same public client flow. The client is a
+separate browser-only headless package. It owns typed uploads through type-only
+router inference, progress, pause, part-boundary resume, `AbortSignal`
+cancellation, safe retry, bounded file and part concurrency, and per-file
 results. UI packages are optional and future work.
 
 ### ObjectStorage
@@ -132,6 +136,21 @@ temporary capabilities in one process. `s3Adapter` accepts a host-configured
 and `auto` region, then uses the same S3-compatible implementation. Other R2
 jurisdictions use a host-configured `S3Client`. Neither adapter creates buckets
 or configures CORS.
+
+M5A extends this purpose-level boundary with the approved provider-native
+multipart capability. Provider upload IDs remain trusted adapter data. Core never
+exposes them to the browser. The server prepares bounded part targets, records
+part receipts, completes the provider session, and then uses the existing
+inspection and record-completion rules. Local storage implements equivalent
+part behavior behind the handler.
+
+For S3-compatible conditional completion, a final provider `409` atomically
+fails the attempt and enters D-028 settlement. A `412` preserves the existing
+object and aborts the losing multipart session before core inspection. An abort
+failure prevents inspection so a retry can finish session settlement first.
+If inspection then definitively finds no object, core fails and settles the
+attempt. Server-driven multipart completion leaves no valid client publication
+that could make an absent key ready later.
 
 ### Download delivery
 
@@ -170,6 +189,12 @@ Represents temporary upload authority: generated object key, signed target or
 other transport target, expected object conditions, expiration, and terminal
 outcome. It is not a file and is never exposed through file-management APIs.
 
+M5A adds a transfer mode and durable multipart state. One active multipart
+attempt owns at most one attached provider session. Completed-part receipts are
+stored independently so a later request can prepare only missing parts. The
+caller must provide the original browser `File` or `Blob` again after reload.
+Filepack does not persist browser bytes.
+
 ## File lifecycle
 
 ```text
@@ -197,13 +222,21 @@ Only ready records are attachable, listable, downloadable, or deletable as
 files. Terminal records retain outcome details briefly for cleanup/audit, then
 are purged under the later cleanup policy.
 
+For multipart, abort and expiry also abort the incomplete provider session.
+Final provider completion stays server-only. Readiness still requires final
+object inspection and the same atomic record transition. D-028 marker
+settlement remains in force for the final object and any late publication
+race. Provider lifecycle cleanup is a backup for sessions created immediately
+before an unrecoverable process failure.
+
 ## Chatpack integration
 
-`@filepack/chatpack` is an optional helper; Filepack core never imports
-Chatpack. It creates versioned attachment metadata from ready file records and
-requires both host conversation authorization and Filepack file authorization
-when resolving an attachment. Message deletion never deletes files; deleted or
-unavailable records resolve to explicit unavailable attachment state.
+Filepack does not publish a Chatpack package. Chatpack owns the optional
+`chatpack/file` integration. The retained handoff creates versioned attachment
+metadata from ready file records and requires both host conversation
+authorization and Filepack file authorization when resolving an attachment.
+Message deletion never deletes files; deleted or unavailable records resolve
+to explicit unavailable attachment state.
 
 Filepack core never imports Chatpack.
 
@@ -230,7 +263,6 @@ attachment.
 @filepack/storage-local
 @filepack/adapter-memory
 @filepack/adapter-drizzle
-@filepack/chatpack
 ```
 
 No `@filepack/server`, UI, framework, transport, or scanner package exists in

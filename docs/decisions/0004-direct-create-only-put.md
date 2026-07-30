@@ -1,6 +1,6 @@
 # ADR 0004 — Production uses create-only signed PUT; local uses handler PUT
 
-- Status: accepted; local handler target protocol amended by ADR 0022
+- Status: accepted; amended by ADRs 0022 and 0031
 - Date: 2026-07-28
 - Decision register: D-004
 
@@ -40,6 +40,10 @@ PUT.
   support.
 - Multipart, resumable transfer, POST policies, and provider-specific targets
   remain out of v0.
+
+ADR 0031 brings provider-native multipart transfer into v0. Single-request PUT
+remains the small-file path. Multipart final publication must preserve the
+create-only invariant.
 
 ## Alternatives rejected
 

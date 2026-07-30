@@ -22,12 +22,13 @@ The first release supports:
 - Progress, cancellation, retry, and clear errors
 - Stable file records, owner-scoped file lists, protected downloads, and safe
   deletion
+- Resume for large uploads at completed-part boundaries
 - A headless client that works without a frontend framework
-- A simple Chatpack attachment bridge
 
 Public delivery, replacement, ownership transfer, folders, search, scans,
-transformations, multipart uploads, resumability, and prebuilt UI are outside
-the first release. They need separate product decisions later.
+transformations, arbitrary byte-offset resume, cross-device resume, and
+prebuilt UI are outside the first release. They need separate product decisions
+later.
 
 ## Why it is different
 
@@ -36,9 +37,9 @@ storage provider. The application owns its files and remains in control.
 
 ## Chatpack
 
-Chatpack messages store stable Filepack attachment IDs. Filepack handles upload,
-ownership, and download access separately, so both projects can evolve without
-sharing internal code.
+Chatpack will own its optional `chatpack/file` integration. The retained design
+stores stable Filepack attachment IDs and keeps upload, ownership, and download
+access in Filepack. The projects do not share core code.
 
 ## Goal
 

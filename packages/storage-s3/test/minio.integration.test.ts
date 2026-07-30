@@ -7,8 +7,12 @@ import {
 import type {
   DirectDownloadTransferInput,
   DirectUploadTransferInput,
+  MultipartPartTransferInput,
 } from "@filepack/core/testing";
-import { objectStorageContract } from "@filepack/core/testing";
+import {
+  multipartObjectStorageContract,
+  objectStorageContract,
+} from "@filepack/core/testing";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { s3Adapter } from "../src/index.js";
@@ -25,6 +29,8 @@ const knownKeys = [
   "objects/direct-mismatch",
   "objects/integration-precondition",
   "objects/integration-download",
+  "objects/multipart-contract",
+  "objects/multipart-abort",
 ] as const;
 
 let client: S3Client;
@@ -60,6 +66,12 @@ describeMinio("real S3-compatible signed transfer", () => {
     createStorage: () => s3Adapter({ client, bucket }),
     upload: executeUpload,
     download: executeDownload,
+  })) {
+    it(contractCase.name, contractCase.run);
+  }
+  for (const contractCase of multipartObjectStorageContract({
+    createStorage: () => s3Adapter({ client, bucket }),
+    uploadPart: executeMultipartPart,
   })) {
     it(contractCase.name, contractCase.run);
   }
@@ -136,6 +148,24 @@ async function executeUpload(input: DirectUploadTransferInput): Promise<void> {
   if (!response.ok) {
     throw new Error(`S3 integration upload failed with ${response.status}.`);
   }
+}
+
+async function executeMultipartPart(
+  input: MultipartPartTransferInput,
+): Promise<{ readonly etag: string }> {
+  if (input.target.kind !== "direct") {
+    throw new Error("Expected a direct multipart target.");
+  }
+  const response = await fetch(input.target.url, {
+    method: input.target.method,
+    headers: input.target.headers,
+    body: await new Response(input.body).arrayBuffer(),
+  });
+  const etag = response.headers.get("etag");
+  if (!response.ok || etag === null) {
+    throw new Error(`Multipart part upload failed with ${response.status}.`);
+  }
+  return { etag };
 }
 
 async function executeDownload(input: DirectDownloadTransferInput) {

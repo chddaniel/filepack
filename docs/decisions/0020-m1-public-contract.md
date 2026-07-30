@@ -1,6 +1,7 @@
 # ADR 0020 — M1 uses one exact public TypeScript contract
 
-- Status: accepted; amended by ADRs 0021, 0022, and 0023
+- Status: accepted; amended by ADRs 0021, 0022, 0023, 0024, 0025, 0028, 0029,
+  and 0031
 - Date: 2026-07-28
 - Decision register: D-020
 

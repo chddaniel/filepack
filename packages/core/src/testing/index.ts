@@ -11,6 +11,7 @@ export {
 } from "./contract-case.js";
 export {
   objectStorageContract,
+  multipartObjectStorageContract,
   type DirectDownloadTransferInput,
   type DirectObjectStorageContractOptions,
   type DirectPreparedDownload,
@@ -19,6 +20,8 @@ export {
   type HandlerObjectStorageContractOptions,
   type ObjectStorageContractBaseOptions,
   type ObjectStorageContractOptions,
+  type MultipartObjectStorageContractOptions,
+  type MultipartPartTransferInput,
 } from "./object-storage-contract.js";
 export {
   fileRecordStoreContract,

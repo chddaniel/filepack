@@ -16,6 +16,8 @@ import {
   type FileRecord,
   type FileRecordStore,
   type IsoTimestamp,
+  type MultipartActiveUploadAttempt,
+  type MultipartPartReceipt,
   type ObjectCleanupClaim,
   type ObjectCleanupTarget,
   type ObjectKey,
@@ -27,7 +29,7 @@ import {
 } from "@filepack/core";
 
 interface StoredAttempt {
-  readonly attempt: ActiveUploadAttempt;
+  attempt: ActiveUploadAttempt;
   status: "active" | "completed" | TerminalAttemptStatus;
 }
 
@@ -35,6 +37,7 @@ interface CleanupJob {
   readonly objectKey: ObjectKey;
   readonly reason: ObjectCleanupClaim["reason"];
   readonly deleteAfter: IsoTimestamp;
+  readonly multipartSessionId?: string;
   claimId?: string;
   leaseExpiresAt?: IsoTimestamp;
   sealedAt?: IsoTimestamp;
@@ -103,6 +106,85 @@ class MemoryAdapter implements FileRecordStore {
   }): Promise<ActiveUploadAttempt | null> {
     const stored = this.attempts.get(input.attemptId);
     return stored?.status === "active" ? clone(stored.attempt) : null;
+  }
+
+  async attachMultipartSession(input: {
+    readonly attemptId: UploadAttemptId;
+    readonly ownerId: string;
+    readonly sessionId: string;
+  }): Promise<AttemptForCompletion> {
+    const stored = this.attempts.get(input.attemptId);
+    if (stored === undefined || stored.attempt.ownerId !== input.ownerId) {
+      return null;
+    }
+    if (stored.status === "completed") {
+      return { state: "completed", file: this.completedFile(stored) };
+    }
+    if (stored.status !== "active") {
+      return {
+        state: "terminal",
+        status: stored.status,
+        cleanup: cleanupTarget(stored.attempt, stored.status),
+      };
+    }
+    if (
+      stored.attempt.transferKind !== "multipart" ||
+      input.sessionId.length === 0
+    ) {
+      throw new Error("Attempt cannot attach a multipart session.");
+    }
+    if (stored.attempt.multipartSessionId === undefined) {
+      stored.attempt = {
+        ...stored.attempt,
+        multipartSessionId: input.sessionId,
+      };
+    }
+    return { state: "active", attempt: clone(stored.attempt) };
+  }
+
+  async recordMultipartParts(input: {
+    readonly attemptId: UploadAttemptId;
+    readonly ownerId: string;
+    readonly parts: readonly MultipartPartReceipt[];
+  }): Promise<AttemptForCompletion> {
+    const stored = this.attempts.get(input.attemptId);
+    if (stored === undefined || stored.attempt.ownerId !== input.ownerId) {
+      return null;
+    }
+    if (stored.status === "completed") {
+      return { state: "completed", file: this.completedFile(stored) };
+    }
+    if (stored.status !== "active") {
+      return {
+        state: "terminal",
+        status: stored.status,
+        cleanup: cleanupTarget(stored.attempt, stored.status),
+      };
+    }
+    if (
+      stored.attempt.transferKind !== "multipart" ||
+      stored.attempt.multipartSessionId === undefined
+    ) {
+      throw new Error("Attempt has no attached multipart session.");
+    }
+    const receipts = new Map(
+      stored.attempt.completedParts.map((part) => [part.partNumber, part.etag]),
+    );
+    for (const part of input.parts) {
+      validatePartReceipt(stored.attempt, part);
+      const existing = receipts.get(part.partNumber);
+      if (existing !== undefined && existing !== part.etag) {
+        throw new FilepackError("UPLOAD_PART_CONFLICT");
+      }
+      receipts.set(part.partNumber, part.etag);
+    }
+    stored.attempt = {
+      ...stored.attempt,
+      completedParts: [...receipts]
+        .sort(([left], [right]) => left - right)
+        .map(([partNumber, etag]) => ({ partNumber, etag })),
+    };
+    return { state: "active", attempt: clone(stored.attempt) };
   }
 
   async completeAttempt(input: {
@@ -243,11 +325,15 @@ class MemoryAdapter implements FileRecordStore {
       const cleanup = deletedCleanup(
         file.objectKey,
         attempt.attempt.deleteAfter,
+        attempt.attempt.transferKind === "multipart"
+          ? attempt.attempt.multipartSessionId
+          : undefined,
       );
       this.enqueueCleanup(
         cleanup.objectKey,
         cleanup.reason,
         cleanup.deleteAfter,
+        cleanup.multipartSessionId,
       );
       return { file: clone(file), cleanup };
     }
@@ -267,10 +353,19 @@ class MemoryAdapter implements FileRecordStore {
       file.objectKey,
       "file_deleted",
       attempt.attempt.deleteAfter,
+      attempt.attempt.transferKind === "multipart"
+        ? attempt.attempt.multipartSessionId
+        : undefined,
     );
     return {
       file: clone(deleted),
-      cleanup: deletedCleanup(file.objectKey, attempt.attempt.deleteAfter),
+      cleanup: deletedCleanup(
+        file.objectKey,
+        attempt.attempt.deleteAfter,
+        attempt.attempt.transferKind === "multipart"
+          ? attempt.attempt.multipartSessionId
+          : undefined,
+      ),
     };
   }
 
@@ -413,6 +508,9 @@ class MemoryAdapter implements FileRecordStore {
       deleteAfter: job.deleteAfter,
       leaseExpiresAt,
       ...(job.sealedAt === undefined ? {} : { sealedAt: job.sealedAt }),
+      ...(job.multipartSessionId === undefined
+        ? {}
+        : { multipartSessionId: job.multipartSessionId }),
     };
   }
 
@@ -434,16 +532,27 @@ class MemoryAdapter implements FileRecordStore {
     });
     stored.status = status;
     const cleanup = cleanupTarget(stored.attempt, status);
-    this.enqueueCleanup(cleanup.objectKey, cleanup.reason, cleanup.deleteAfter);
+    this.enqueueCleanup(
+      cleanup.objectKey,
+      cleanup.reason,
+      cleanup.deleteAfter,
+      cleanup.multipartSessionId,
+    );
   }
 
   private enqueueCleanup(
     objectKey: ObjectKey,
     reason: ObjectCleanupClaim["reason"],
     deleteAfter: IsoTimestamp,
+    multipartSessionId?: string,
   ): void {
     if (!this.cleanup.has(objectKey)) {
-      this.cleanup.set(objectKey, { objectKey, reason, deleteAfter });
+      this.cleanup.set(objectKey, {
+        objectKey,
+        reason,
+        deleteAfter,
+        ...(multipartSessionId === undefined ? {} : { multipartSessionId }),
+      });
     }
   }
 }
@@ -561,14 +670,40 @@ function cleanupTarget(
           ? "upload_expired"
           : "upload_failed",
     deleteAfter: attempt.deleteAfter,
+    ...(attempt.transferKind === "multipart" &&
+    attempt.multipartSessionId !== undefined
+      ? { multipartSessionId: attempt.multipartSessionId }
+      : {}),
   };
+}
+
+function validatePartReceipt(
+  attempt: MultipartActiveUploadAttempt,
+  part: MultipartPartReceipt,
+): void {
+  if (
+    !Number.isSafeInteger(part.partNumber) ||
+    part.partNumber < 1 ||
+    part.partNumber > attempt.partCount ||
+    typeof part.etag !== "string" ||
+    part.etag.length === 0 ||
+    part.etag.length > 1_024
+  ) {
+    throw new FilepackError("UPLOAD_PART_INVALID");
+  }
 }
 
 function deletedCleanup(
   objectKey: ObjectKey,
   deleteAfter: IsoTimestamp,
+  multipartSessionId?: string,
 ): ObjectCleanupTarget {
-  return { objectKey, reason: "file_deleted", deleteAfter };
+  return {
+    objectKey,
+    reason: "file_deleted",
+    deleteAfter,
+    ...(multipartSessionId === undefined ? {} : { multipartSessionId }),
+  };
 }
 
 function validateLease(now: IsoTimestamp, leaseExpiresAt: IsoTimestamp): void {

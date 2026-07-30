@@ -1,6 +1,6 @@
 # ADR 0019 — Cleanup uses durable leases and reconciliation uses maintenance traversal
 
-- Status: accepted
+- Status: accepted; amended by ADRs 0028 and 0031
 - Date: 2026-07-28
 - Decision register: D-019
 - Amends: D-008 and D-011

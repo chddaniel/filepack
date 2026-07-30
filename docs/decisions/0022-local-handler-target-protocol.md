@@ -1,6 +1,6 @@
 # ADR 0022 — Local handler targets use fixed paths and active-transfer lookup
 
-- Status: accepted
+- Status: accepted; amended by ADRs 0028 and 0031
 - Date: 2026-07-28
 - Decision register: D-022
 - Amends: D-004, D-008, D-018, D-020, and D-021

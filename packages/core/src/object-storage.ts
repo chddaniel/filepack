@@ -62,8 +62,91 @@ export interface DownloadBody {
   readonly contentType: string | null;
 }
 
+/** Trusted multipart part geometry used when preparing a transfer target. */
+export interface MultipartPartInput {
+  /** One-based part number. */
+  readonly partNumber: number;
+  /** Exact byte size required for this part. */
+  readonly expectedSize: number;
+}
+
+/** Internal direct or handler target for one multipart part. */
+export type PreparedMultipartPart =
+  | {
+      /** One-based part number. */
+      readonly partNumber: number;
+      /** Direct-to-storage target kind. */
+      readonly kind: "direct";
+      /** Short-lived signed part URL. */
+      readonly url: string;
+      /** Required transfer method. */
+      readonly method: "PUT";
+      /** Signed headers required by the object store. */
+      readonly headers: Readonly<Record<string, string>>;
+      /** Timestamp after which the target is invalid. */
+      readonly expiresAt: IsoTimestamp;
+    }
+  | {
+      /** One-based part number. */
+      readonly partNumber: number;
+      /** Same-origin handler target kind. */
+      readonly kind: "handler";
+      /** Opaque capability bound to this exact part transfer. */
+      readonly capability: string;
+      /** Timestamp after which the capability is invalid. */
+      readonly expiresAt: IsoTimestamp;
+    };
+
+/** Purpose-level provider-native multipart storage capability. */
+export interface MultipartObjectStorage {
+  /** Creates one incomplete multipart session for a trusted object key. */
+  createMultipartUpload(input: {
+    readonly objectKey: ObjectKey;
+    readonly contentType: string;
+  }): Promise<{ readonly sessionId: string }>;
+
+  /** Prepares bounded short-lived targets for selected parts. */
+  prepareMultipartParts(input: {
+    readonly objectKey: ObjectKey;
+    readonly sessionId: string;
+    readonly parts: readonly MultipartPartInput[];
+    readonly expiresAt: IsoTimestamp;
+  }): Promise<readonly PreparedMultipartPart[]>;
+
+  /** Redeems one handler capability and persists an exact-size part. */
+  writeMultipartPart(input: {
+    readonly capability: string;
+    readonly objectKey: ObjectKey;
+    readonly sessionId: string;
+    readonly partNumber: number;
+    readonly contentType: string;
+    readonly body: ReadableStream<Uint8Array>;
+  }): Promise<{ readonly etag: string }>;
+
+  /**
+   * Publishes one object from ordered, provider-validated part receipts.
+   * A terminal provider publication race must throw `UPLOAD_ATTEMPT_FAILED`.
+   */
+  completeMultipartUpload(input: {
+    readonly objectKey: ObjectKey;
+    readonly sessionId: string;
+    readonly parts: readonly {
+      readonly partNumber: number;
+      readonly etag: string;
+    }[];
+  }): Promise<void>;
+
+  /** Idempotently removes one incomplete multipart session. */
+  abortMultipartUpload(input: {
+    readonly objectKey: ObjectKey;
+    readonly sessionId: string;
+  }): Promise<void>;
+}
+
 /** Purpose-level Web-standard boundary for object storage. */
 export interface ObjectStorage {
+  /** Optional provider-native multipart capability. */
+  readonly multipart?: MultipartObjectStorage;
   /** Prepares a create-only upload bound to a server-generated object key. */
   prepareUpload(input: {
     readonly objectKey: ObjectKey;

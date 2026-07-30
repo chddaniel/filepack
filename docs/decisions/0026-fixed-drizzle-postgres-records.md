@@ -1,6 +1,6 @@
 # ADR 0026 — M2 uses fixed Drizzle PostgreSQL record tables
 
-- Status: accepted
+- Status: accepted; schema amended by ADRs 0028 and 0031
 - Date: 2026-07-28
 - Decision register: D-026
 - Implements: D-008, D-013, D-014, D-015, and D-019

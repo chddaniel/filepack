@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { FilepackError } from "./errors.js";
 import { createFilepack } from "./filepack.js";
+import type { MultipartPartReceipt } from "./domain.js";
 import { route } from "./routes.js";
 import { UPLOAD_CAPABILITY_HEADER } from "./targets.js";
 import {
@@ -54,6 +56,89 @@ function setup(
   return { api, records, storage };
 }
 
+function setupMultipart(
+  input: {
+    readonly storage?: FakeObjectStorage;
+    readonly records?: FakeFileRecordStore;
+    readonly multipart?:
+      | false
+      | {
+          readonly thresholdBytes?: number;
+          readonly partSizeBytes?: number;
+          readonly attemptTtlSeconds?: number;
+        };
+    readonly maxFileSize?: number;
+  } = {},
+) {
+  const storage = input.storage ?? new FakeObjectStorage();
+  const records = input.records ?? new FakeFileRecordStore();
+  const api = createFilepack({
+    storage,
+    records,
+    ...(input.multipart === undefined ? {} : { multipart: input.multipart }),
+    routes: {
+      large: route({
+        accepts: ["application/octet-stream"],
+        maxFileSize: input.maxFileSize ?? 6 * 1024 * 1024,
+        maxFileCount: 1,
+      }),
+    },
+  });
+  return { api, records, storage };
+}
+
+async function createLargePlan(
+  fixture: ReturnType<typeof setupMultipart>,
+  size: number,
+) {
+  const [plan] = await fixture.api.createUploadPlans({
+    actor: owner,
+    route: "large",
+    routeInput: undefined,
+    files: [{ name: "large.bin", type: "application/octet-stream", size }],
+  });
+  if (plan === undefined) {
+    throw new Error("expected upload plan");
+  }
+  return plan;
+}
+
+async function prepareAndRecordOnlyMultipartPart(
+  fixture: ReturnType<typeof setupMultipart>,
+  plan: Awaited<ReturnType<typeof createLargePlan>>,
+) {
+  const prepared = await fixture.api.prepareUploadParts({
+    actor: owner,
+    attemptId: plan.attemptId,
+    partNumbers: [1],
+  });
+  const attempt = fixture.records.attempts.get(plan.attemptId)?.attempt;
+  const target = prepared.targets[0];
+  const capability = target?.headers[UPLOAD_CAPABILITY_HEADER];
+  if (
+    attempt?.transferKind !== "multipart" ||
+    attempt.multipartSessionId === undefined ||
+    target === undefined ||
+    capability === undefined
+  ) {
+    throw new Error("expected multipart transfer state");
+  }
+  const receipt = await fixture.storage.writeMultipartPart({
+    capability,
+    objectKey: attempt.objectKey,
+    sessionId: attempt.multipartSessionId,
+    partNumber: 1,
+    contentType: attempt.expectedContentType,
+    body: streamBytes(new Uint8Array(2)),
+  });
+  await fixture.api.recordUploadParts({
+    actor: owner,
+    attemptId: plan.attemptId,
+    parts: [{ partNumber: 1, etag: receipt.etag }],
+  });
+  return attempt;
+}
+
 async function planAndWrite(fixture: ReturnType<typeof setup>, actor = owner) {
   const [plan] = await fixture.api.createUploadPlans({
     actor,
@@ -63,6 +148,9 @@ async function planAndWrite(fixture: ReturnType<typeof setup>, actor = owner) {
   });
   if (plan === undefined) {
     throw new Error("expected upload plan");
+  }
+  if (plan.target.kind !== "single") {
+    throw new Error("expected single upload target");
   }
   const capability = plan.target.headers[UPLOAD_CAPABILITY_HEADER];
   if (capability === undefined) {
@@ -213,6 +301,9 @@ describe("Filepack lifecycle", () => {
     if (plan === undefined) {
       throw new Error("expected upload plan");
     }
+    if (plan.target.kind !== "single") {
+      throw new Error("expected single upload target");
+    }
     const capability = plan.target.headers[UPLOAD_CAPABILITY_HEADER];
     if (capability === undefined) {
       throw new Error("expected upload capability");
@@ -298,6 +389,9 @@ describe("Filepack lifecycle", () => {
     if (plan === undefined) {
       throw new Error("expected upload plan");
     }
+    if (plan.target.kind !== "single") {
+      throw new Error("expected single upload target");
+    }
 
     const error = await expectFilepackError(
       fixture.api.completeUpload({
@@ -324,6 +418,9 @@ describe("Filepack lifecycle", () => {
     });
     if (plan === undefined) {
       throw new Error("expected upload plan");
+    }
+    if (plan.target.kind !== "single") {
+      throw new Error("expected single upload target");
     }
     const attempt = fixture.records.attempts.get(plan.attemptId)?.attempt;
     if (attempt === undefined) {
@@ -409,6 +506,9 @@ describe("Filepack lifecycle", () => {
     });
     if (plan === undefined) {
       throw new Error("expected upload plan");
+    }
+    if (plan.target.kind !== "single") {
+      throw new Error("expected single upload target");
     }
     const attempt = fixture.records.attempts.get(plan.attemptId)?.attempt;
     const capability = plan.target.headers[UPLOAD_CAPABILITY_HEADER];
@@ -667,5 +767,554 @@ describe("Filepack lifecycle", () => {
     await expect(
       fixture.api.deleteFile({ actor: owner, fileId: "unknown" }),
     ).resolves.toEqual({ status: "deleted" });
+  });
+
+  it("selects multipart at the threshold and keeps smaller files on single PUT", async () => {
+    const threshold = 5 * 1024 * 1024;
+    const below = setupMultipart({
+      multipart: { thresholdBytes: threshold },
+      maxFileSize: threshold,
+    });
+    const at = setupMultipart({
+      multipart: { thresholdBytes: threshold },
+      maxFileSize: threshold,
+    });
+
+    expect((await createLargePlan(below, threshold - 1)).target.kind).toBe(
+      "single",
+    );
+    expect((await createLargePlan(at, threshold)).target.kind).toBe(
+      "multipart",
+    );
+  });
+
+  it("falls back to single PUT when multipart is disabled or unavailable", async () => {
+    const disabled = setupMultipart({
+      multipart: false,
+      maxFileSize: 6 * 1024 * 1024,
+    });
+    const unavailableStorage = new FakeObjectStorage();
+    Object.defineProperty(unavailableStorage, "multipart", {
+      value: undefined,
+    });
+    const unavailable = setupMultipart({
+      storage: unavailableStorage,
+      multipart: { thresholdBytes: 1 },
+      maxFileSize: 6 * 1024 * 1024,
+    });
+
+    expect((await createLargePlan(disabled, 6 * 1024 * 1024)).target.kind).toBe(
+      "single",
+    );
+    expect(
+      (await createLargePlan(unavailable, 6 * 1024 * 1024)).target.kind,
+    ).toBe("single");
+  });
+
+  it("expands effective part size without exceeding maximum geometry", async () => {
+    const maxSize = 5 * 1024 * 1024 * 1024 * 1024;
+    const fixture = setupMultipart({
+      multipart: { thresholdBytes: 1, partSizeBytes: 5 * 1024 * 1024 },
+      maxFileSize: maxSize,
+    });
+    const plan = await createLargePlan(fixture, maxSize);
+    if (plan.target.kind !== "multipart") {
+      throw new Error("expected multipart plan");
+    }
+    expect(plan.target.partCount).toBe(10_000);
+    expect(plan.target.partSize).toBe(Math.ceil(maxSize / 10_000));
+    expect(plan.target.partSize).toBeLessThanOrEqual(5 * 1024 * 1024 * 1024);
+
+    const overflow = setupMultipart({
+      multipart: { thresholdBytes: 1 },
+      maxFileSize: maxSize + 1,
+    });
+    await expectFilepackError(
+      createLargePlan(overflow, maxSize + 1),
+      "FILE_TOO_LARGE",
+    );
+  });
+
+  it("rejects invalid and already-completed multipart prepare batches", async () => {
+    const fixture = setupMultipart({ multipart: { thresholdBytes: 1 } });
+    const plan = await createLargePlan(fixture, 2);
+    const invalidBatches = [
+      [],
+      [0],
+      [2],
+      [10_001],
+      [1, 1],
+      Array.from({ length: 17 }, () => 1),
+    ] as const;
+    for (const partNumbers of invalidBatches) {
+      await expectFilepackError(
+        fixture.api.prepareUploadParts({
+          actor: owner,
+          attemptId: plan.attemptId,
+          partNumbers,
+        }),
+        "UPLOAD_PART_INVALID",
+      );
+    }
+
+    const prepared = await fixture.api.prepareUploadParts({
+      actor: owner,
+      attemptId: plan.attemptId,
+      partNumbers: [1],
+    });
+    const attempt = fixture.records.attempts.get(plan.attemptId)?.attempt;
+    const target = prepared.targets[0];
+    const capability = target?.headers[UPLOAD_CAPABILITY_HEADER];
+    if (
+      attempt?.transferKind !== "multipart" ||
+      attempt.multipartSessionId === undefined ||
+      target === undefined ||
+      capability === undefined
+    ) {
+      throw new Error("expected multipart transfer state");
+    }
+    const receipt = await fixture.storage.multipart.writeMultipartPart({
+      capability,
+      objectKey: attempt.objectKey,
+      sessionId: attempt.multipartSessionId,
+      partNumber: 1,
+      contentType: attempt.expectedContentType,
+      body: streamBytes(new Uint8Array(2)),
+    });
+    await fixture.api.recordUploadParts({
+      actor: owner,
+      attemptId: plan.attemptId,
+      parts: [{ partNumber: 1, etag: receipt.etag }],
+    });
+    await expectFilepackError(
+      fixture.api.prepareUploadParts({
+        actor: owner,
+        attemptId: plan.attemptId,
+        partNumbers: [1],
+      }),
+      "UPLOAD_PART_INVALID",
+    );
+  });
+
+  it("returns safe owner-scoped status and rejects incomplete completion", async () => {
+    const fixture = setupMultipart({ multipart: { thresholdBytes: 1 } });
+    const plan = await createLargePlan(fixture, 2);
+    await fixture.api.prepareUploadParts({
+      actor: owner,
+      attemptId: plan.attemptId,
+      partNumbers: [1],
+    });
+
+    const status = await fixture.api.getUploadStatus({
+      actor: owner,
+      attemptId: plan.attemptId,
+    });
+    expect(status).toMatchObject({
+      state: "active",
+      transfer: { kind: "multipart", completedPartNumbers: [] },
+    });
+    expect(status).not.toHaveProperty("objectKey");
+    expect(status).not.toHaveProperty("multipartSessionId");
+    expect(JSON.stringify(status)).not.toContain("multipart-session");
+    await expectFilepackError(
+      fixture.api.getUploadStatus({
+        actor: otherOwner,
+        attemptId: plan.attemptId,
+      }),
+      "UPLOAD_ATTEMPT_NOT_FOUND",
+    );
+    await expectFilepackError(
+      fixture.api.completeUpload({
+        actor: owner,
+        attemptId: plan.attemptId,
+      }),
+      "OBJECT_NOT_READY",
+    );
+  });
+
+  it("aborts the losing provider session in an attachment race", async () => {
+    const storage = new FakeObjectStorage();
+    const records = new FakeFileRecordStore();
+    const fixture = setupMultipart({
+      storage,
+      records,
+      multipart: { thresholdBytes: 1 },
+    });
+    const originalAttach = records.attachMultipartSession.bind(records);
+    const originalAbort = storage.abortMultipartUpload.bind(storage);
+    const aborted: string[] = [];
+    let winnerSessionId: string | undefined;
+    records.attachMultipartSession = async (input) => {
+      if (winnerSessionId === undefined) {
+        const attempt = records.attempts.get(input.attemptId)?.attempt;
+        if (attempt === undefined) {
+          throw new Error("expected active attempt");
+        }
+        const winner = await storage.createMultipartUpload({
+          objectKey: attempt.objectKey,
+          contentType: attempt.expectedContentType,
+        });
+        winnerSessionId = winner.sessionId;
+        await originalAttach({ ...input, sessionId: winner.sessionId });
+      }
+      return originalAttach(input);
+    };
+    storage.abortMultipartUpload = async (input) => {
+      aborted.push(input.sessionId);
+      await originalAbort(input);
+    };
+
+    const plan = await createLargePlan(fixture, 2);
+    await expect(
+      fixture.api.prepareUploadParts({
+        actor: owner,
+        attemptId: plan.attemptId,
+        partNumbers: [1],
+      }),
+    ).resolves.toMatchObject({ targets: [{ partNumber: 1 }] });
+    expect(aborted).toHaveLength(1);
+    expect(aborted[0]).not.toBe(winnerSessionId);
+  });
+
+  it("aborts multipart authority and seals after verification failure", async () => {
+    const storage = new FakeObjectStorage();
+    const fixture = setupMultipart({
+      storage,
+      multipart: { thresholdBytes: 1 },
+    });
+    const originalComplete = storage.completeMultipartUpload.bind(storage);
+    const originalAbort = storage.abortMultipartUpload.bind(storage);
+    const aborted: string[] = [];
+    storage.completeMultipartUpload = async (input) => {
+      await originalComplete(input);
+      storage.seedObject(
+        input.objectKey,
+        new Uint8Array([9]),
+        "application/octet-stream",
+      );
+    };
+    storage.abortMultipartUpload = async (input) => {
+      aborted.push(input.sessionId);
+      await originalAbort(input);
+    };
+    const plan = await createLargePlan(fixture, 2);
+    const prepared = await fixture.api.prepareUploadParts({
+      actor: owner,
+      attemptId: plan.attemptId,
+      partNumbers: [1],
+    });
+    const attempt = fixture.records.attempts.get(plan.attemptId)?.attempt;
+    const target = prepared.targets[0];
+    const capability = target?.headers[UPLOAD_CAPABILITY_HEADER];
+    if (
+      attempt?.transferKind !== "multipart" ||
+      attempt.multipartSessionId === undefined ||
+      target === undefined ||
+      capability === undefined
+    ) {
+      throw new Error("expected multipart transfer state");
+    }
+    const receipt = await storage.writeMultipartPart({
+      capability,
+      objectKey: attempt.objectKey,
+      sessionId: attempt.multipartSessionId,
+      partNumber: 1,
+      contentType: attempt.expectedContentType,
+      body: streamBytes(new Uint8Array(2)),
+    });
+    await fixture.api.recordUploadParts({
+      actor: owner,
+      attemptId: plan.attemptId,
+      parts: [{ partNumber: 1, etag: receipt.etag }],
+    });
+
+    await expectFilepackError(
+      fixture.api.completeUpload({ actor: owner, attemptId: plan.attemptId }),
+      "OBJECT_MISMATCH",
+    );
+    expect(aborted).toContain(attempt.multipartSessionId);
+    expect(storage.sealedObjectKeys).toContain(attempt.objectKey);
+  });
+
+  it("makes a terminal multipart publication conflict durable", async () => {
+    const storage = new FakeObjectStorage();
+    const fixture = setupMultipart({
+      storage,
+      multipart: { thresholdBytes: 1 },
+    });
+    const originalAbort = storage.abortMultipartUpload.bind(storage);
+    const aborted: string[] = [];
+    let completionCalls = 0;
+    storage.completeMultipartUpload = async () => {
+      completionCalls += 1;
+      throw new FilepackError("UPLOAD_ATTEMPT_FAILED");
+    };
+    storage.abortMultipartUpload = async (input) => {
+      aborted.push(input.sessionId);
+      await originalAbort(input);
+    };
+    const plan = await createLargePlan(fixture, 2);
+    const prepared = await fixture.api.prepareUploadParts({
+      actor: owner,
+      attemptId: plan.attemptId,
+      partNumbers: [1],
+    });
+    const attempt = fixture.records.attempts.get(plan.attemptId)?.attempt;
+    const target = prepared.targets[0];
+    const capability = target?.headers[UPLOAD_CAPABILITY_HEADER];
+    if (
+      attempt?.transferKind !== "multipart" ||
+      attempt.multipartSessionId === undefined ||
+      target === undefined ||
+      capability === undefined
+    ) {
+      throw new Error("expected multipart transfer state");
+    }
+    expect(
+      await storage.inspectObject({ objectKey: attempt.objectKey }),
+    ).toBeNull();
+    const receipt = await storage.writeMultipartPart({
+      capability,
+      objectKey: attempt.objectKey,
+      sessionId: attempt.multipartSessionId,
+      partNumber: 1,
+      contentType: attempt.expectedContentType,
+      body: streamBytes(new Uint8Array(2)),
+    });
+    await fixture.api.recordUploadParts({
+      actor: owner,
+      attemptId: plan.attemptId,
+      parts: [{ partNumber: 1, etag: receipt.etag }],
+    });
+
+    await expect(
+      fixture.api.completeUpload({ actor: owner, attemptId: plan.attemptId }),
+    ).rejects.toMatchObject({
+      code: "UPLOAD_ATTEMPT_FAILED",
+      retryable: false,
+    });
+    await expect(
+      fixture.api.getUploadStatus({
+        actor: owner,
+        attemptId: plan.attemptId,
+      }),
+    ).resolves.toEqual({ state: "terminal", status: "failed" });
+    await expect(
+      fixture.api.completeUpload({ actor: owner, attemptId: plan.attemptId }),
+    ).rejects.toMatchObject({
+      code: "UPLOAD_ATTEMPT_FAILED",
+      retryable: false,
+    });
+    expect(completionCalls).toBe(1);
+    expect(aborted).toContain(attempt.multipartSessionId);
+    expect(storage.sealedObjectKeys).toContain(attempt.objectKey);
+  });
+
+  it("fails a multipart attempt when completion returns without an object", async () => {
+    const storage = new FakeObjectStorage();
+    const fixture = setupMultipart({
+      storage,
+      multipart: { thresholdBytes: 1 },
+    });
+    const originalAbort = storage.abortMultipartUpload.bind(storage);
+    const aborted: string[] = [];
+    let completionCalls = 0;
+    storage.completeMultipartUpload = async () => {
+      completionCalls += 1;
+    };
+    storage.abortMultipartUpload = async (input) => {
+      aborted.push(input.sessionId);
+      await originalAbort(input);
+    };
+    const plan = await createLargePlan(fixture, 2);
+    const attempt = await prepareAndRecordOnlyMultipartPart(fixture, plan);
+
+    await expect(
+      fixture.api.completeUpload({ actor: owner, attemptId: plan.attemptId }),
+    ).rejects.toMatchObject({
+      code: "UPLOAD_ATTEMPT_FAILED",
+      retryable: false,
+    });
+    await expect(
+      fixture.api.getUploadStatus({
+        actor: owner,
+        attemptId: plan.attemptId,
+      }),
+    ).resolves.toEqual({ state: "terminal", status: "failed" });
+    await expect(
+      fixture.api.completeUpload({ actor: owner, attemptId: plan.attemptId }),
+    ).rejects.toMatchObject({
+      code: "UPLOAD_ATTEMPT_FAILED",
+      retryable: false,
+    });
+    expect(completionCalls).toBe(1);
+    expect(aborted).toContain(attempt.multipartSessionId);
+    expect(storage.sealedObjectKeys).toContain(attempt.objectKey);
+  });
+
+  it("retries cleanup without repeating terminal multipart completion", async () => {
+    const storage = new FakeObjectStorage();
+    const fixture = setupMultipart({
+      storage,
+      multipart: { thresholdBytes: 1 },
+    });
+    const originalAbort = storage.abortMultipartUpload.bind(storage);
+    let completionCalls = 0;
+    let abortCalls = 0;
+    storage.completeMultipartUpload = async () => {
+      completionCalls += 1;
+      throw new FilepackError("UPLOAD_ATTEMPT_FAILED");
+    };
+    storage.abortMultipartUpload = async (input) => {
+      abortCalls += 1;
+      if (abortCalls === 1) {
+        throw new Error("temporary abort failure");
+      }
+      await originalAbort(input);
+    };
+    const plan = await createLargePlan(fixture, 2);
+    const attempt = await prepareAndRecordOnlyMultipartPart(fixture, plan);
+
+    await expect(
+      fixture.api.completeUpload({ actor: owner, attemptId: plan.attemptId }),
+    ).rejects.toMatchObject({
+      code: "STORAGE_UNAVAILABLE",
+      retryable: true,
+    });
+    await expect(
+      fixture.api.getUploadStatus({
+        actor: owner,
+        attemptId: plan.attemptId,
+      }),
+    ).resolves.toEqual({ state: "terminal", status: "failed" });
+    expect(storage.sealedObjectKeys).not.toContain(attempt.objectKey);
+
+    await expect(
+      fixture.api.completeUpload({ actor: owner, attemptId: plan.attemptId }),
+    ).rejects.toMatchObject({
+      code: "UPLOAD_ATTEMPT_FAILED",
+      retryable: false,
+    });
+    expect(completionCalls).toBe(1);
+    expect(abortCalls).toBe(2);
+    expect(storage.sealedObjectKeys).toContain(attempt.objectKey);
+  });
+
+  it("aborts and seals an attached multipart session on expiry", async () => {
+    const storage = new FakeObjectStorage();
+    const fixture = setupMultipart({
+      storage,
+      multipart: { thresholdBytes: 1, attemptTtlSeconds: 60 },
+    });
+    const originalAbort = storage.abortMultipartUpload.bind(storage);
+    const aborted: string[] = [];
+    storage.abortMultipartUpload = async (input) => {
+      aborted.push(input.sessionId);
+      await originalAbort(input);
+    };
+    const plan = await createLargePlan(fixture, 2);
+    await fixture.api.prepareUploadParts({
+      actor: owner,
+      attemptId: plan.attemptId,
+      partNumbers: [1],
+    });
+    const attempt = fixture.records.attempts.get(plan.attemptId)?.attempt;
+    if (
+      attempt?.transferKind !== "multipart" ||
+      attempt.multipartSessionId === undefined
+    ) {
+      throw new Error("expected attached multipart session");
+    }
+    vi.advanceTimersByTime(61_000);
+
+    await expect(
+      fixture.api.getUploadStatus({
+        actor: owner,
+        attemptId: plan.attemptId,
+      }),
+    ).resolves.toEqual({ state: "terminal", status: "expired" });
+    expect(aborted).toContain(attempt.multipartSessionId);
+    expect(storage.sealedObjectKeys).toContain(attempt.objectKey);
+  });
+
+  it("resumes multipart attempts from durable completed-part receipts", async () => {
+    const storage = new FakeObjectStorage();
+    const records = new FakeFileRecordStore();
+    const api = createFilepack({
+      storage,
+      records,
+      multipart: { thresholdBytes: 1, partSizeBytes: 5 * 1024 * 1024 },
+      routes: {
+        large: route({
+          accepts: ["application/octet-stream"],
+          maxFileSize: 6 * 1024 * 1024,
+          maxFileCount: 1,
+        }),
+      },
+    });
+    const size = 5 * 1024 * 1024 + 2;
+    const [plan] = await api.createUploadPlans({
+      actor: owner,
+      route: "large",
+      routeInput: undefined,
+      files: [{ name: "large.bin", type: "application/octet-stream", size }],
+    });
+    expect(plan?.target).toEqual({
+      kind: "multipart",
+      partSize: 5 * 1024 * 1024,
+      partCount: 2,
+      expiresAt: "2026-01-02T00:00:00.000Z",
+    });
+    if (plan?.target.kind !== "multipart") {
+      throw new Error("expected multipart plan");
+    }
+    const prepared = await api.prepareUploadParts({
+      actor: owner,
+      attemptId: plan.attemptId,
+      partNumbers: [1, 2],
+    });
+    const receipts: MultipartPartReceipt[] = [];
+    for (const target of prepared.targets) {
+      const attempt = records.attempts.get(plan.attemptId)?.attempt;
+      const capability = target.headers[UPLOAD_CAPABILITY_HEADER];
+      if (
+        attempt?.transferKind !== "multipart" ||
+        attempt.multipartSessionId === undefined ||
+        capability === undefined
+      ) {
+        throw new Error("expected multipart transfer state");
+      }
+      const partSize = target.partNumber === 1 ? 5 * 1024 * 1024 : 2;
+      const receipt = await storage.multipart.writeMultipartPart({
+        capability,
+        objectKey: attempt.objectKey,
+        sessionId: attempt.multipartSessionId,
+        partNumber: target.partNumber,
+        contentType: "application/octet-stream",
+        body: streamBytes(new Uint8Array(partSize)),
+      });
+      receipts.push({ partNumber: target.partNumber, etag: receipt.etag });
+    }
+    await api.recordUploadParts({
+      actor: owner,
+      attemptId: plan.attemptId,
+      parts: [receipts[1] as MultipartPartReceipt],
+    });
+    const resumed = await api.getUploadStatus({
+      actor: owner,
+      attemptId: plan.attemptId,
+    });
+    expect(resumed).toMatchObject({
+      state: "active",
+      transfer: { kind: "multipart", completedPartNumbers: [2] },
+    });
+    await api.recordUploadParts({
+      actor: owner,
+      attemptId: plan.attemptId,
+      parts: [receipts[0] as MultipartPartReceipt],
+    });
+    await expect(
+      api.completeUpload({ actor: owner, attemptId: plan.attemptId }),
+    ).resolves.toMatchObject({ id: plan.fileId, size });
   });
 });

@@ -11,8 +11,12 @@ import { S3Client } from "@aws-sdk/client-s3";
 import type {
   DirectDownloadTransferInput,
   DirectUploadTransferInput,
+  MultipartPartTransferInput,
 } from "@filepack/core/testing";
-import { objectStorageContract } from "@filepack/core/testing";
+import {
+  multipartObjectStorageContract,
+  objectStorageContract,
+} from "@filepack/core/testing";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { r2Adapter, s3Adapter } from "../src/index.js";
@@ -41,6 +45,12 @@ describe("S3 ObjectStorage contract over an HTTP fixture", () => {
     createStorage: () => s3Adapter({ client, bucket: BUCKET }),
     upload: executeUpload,
     download: executeDownload,
+  })) {
+    it(contractCase.name, contractCase.run);
+  }
+  for (const contractCase of multipartObjectStorageContract({
+    createStorage: () => s3Adapter({ client, bucket: BUCKET }),
+    uploadPart: executeMultipartPart,
   })) {
     it(contractCase.name, contractCase.run);
   }
@@ -128,6 +138,171 @@ describe("S3 signing and errors", () => {
       storage.inspectObject({ objectKey: "objects/explicit-no-such-key" }),
     ).resolves.toBeNull();
     expect(fixture.bucketHeadCount).toBe(0);
+  });
+
+  it("handles NoSuchUpload only when aborting or a final object exists", async () => {
+    const storage = s3Adapter({ client, bucket: BUCKET });
+    if (storage.multipart === undefined) {
+      throw new Error("expected multipart capability");
+    }
+    const noSuchUpload = () =>
+      Object.assign(new Error("NoSuchUpload"), {
+        name: "NoSuchUpload",
+        $metadata: { httpStatusCode: 404 },
+      });
+
+    fixture.objects.set("objects/completed-before-retry", {
+      body: new Uint8Array([1]),
+      contentType: "text/plain",
+    });
+    vi.spyOn(client, "send").mockRejectedValueOnce(noSuchUpload());
+    await expect(
+      storage.multipart.completeMultipartUpload({
+        objectKey: "objects/completed-before-retry",
+        sessionId: "missing-session",
+        parts: [{ partNumber: 1, etag: '"etag"' }],
+      }),
+    ).resolves.toBeUndefined();
+
+    vi.spyOn(client, "send").mockRejectedValueOnce(noSuchUpload());
+    await expect(
+      storage.multipart.completeMultipartUpload({
+        objectKey: "objects/missing-session-and-object",
+        sessionId: "missing-session",
+        parts: [{ partNumber: 1, etag: '"etag"' }],
+      }),
+    ).rejects.toMatchObject({ code: "STORAGE_UNAVAILABLE" });
+
+    vi.spyOn(client, "send").mockRejectedValueOnce(noSuchUpload());
+    await expect(
+      storage.multipart.abortMultipartUpload({
+        objectKey: "objects/missing-session-and-object",
+        sessionId: "missing-session",
+      }),
+    ).resolves.toBeUndefined();
+  });
+
+  it("reports 409 multipart publication conflicts as terminal", async () => {
+    const storage = s3Adapter({ client, bucket: BUCKET });
+    if (storage.multipart === undefined) {
+      throw new Error("expected multipart capability");
+    }
+    const objectKey = "objects/conditional-request-conflict";
+    fixture.multipartCompletionConflictKeys.add(objectKey);
+    const session = await storage.multipart.createMultipartUpload({
+      objectKey,
+      contentType: "text/plain",
+    });
+    const [target] = await storage.multipart.prepareMultipartParts({
+      objectKey,
+      sessionId: session.sessionId,
+      parts: [{ partNumber: 1, expectedSize: 1 }],
+      expiresAt: futureExpiry(),
+    });
+    if (target === undefined) {
+      throw new Error("expected multipart part target");
+    }
+    const receipt = await executeMultipartPart({
+      storage,
+      target,
+      objectKey,
+      sessionId: session.sessionId,
+      contentType: "text/plain",
+      body: new Blob([new Uint8Array([1])]).stream(),
+    });
+
+    await expect(
+      storage.multipart.completeMultipartUpload({
+        objectKey,
+        sessionId: session.sessionId,
+        parts: [{ partNumber: 1, etag: receipt.etag }],
+      }),
+    ).rejects.toMatchObject({
+      code: "UPLOAD_ATTEMPT_FAILED",
+      retryable: false,
+    });
+    expect(fixture.objects.has(objectKey)).toBe(false);
+    expect(fixture.multipartUploads.has(session.sessionId)).toBe(true);
+  });
+
+  it("keeps an unrelated HTTP 409 as a storage failure", async () => {
+    const storage = s3Adapter({ client, bucket: BUCKET });
+    if (storage.multipart === undefined) {
+      throw new Error("expected multipart capability");
+    }
+    const objectKey = "objects/unrelated-conflict";
+    fixture.multipartUnknownConflictKeys.add(objectKey);
+    const session = await storage.multipart.createMultipartUpload({
+      objectKey,
+      contentType: "text/plain",
+    });
+
+    await expect(
+      storage.multipart.completeMultipartUpload({
+        objectKey,
+        sessionId: session.sessionId,
+        parts: [{ partNumber: 1, etag: '"unused"' }],
+      }),
+    ).rejects.toMatchObject({
+      code: "STORAGE_UNAVAILABLE",
+      retryable: true,
+    });
+    expect(fixture.multipartUploads.has(session.sessionId)).toBe(true);
+  });
+
+  it("preserves an existing object and settles 412 multipart sessions", async () => {
+    const storage = s3Adapter({ client, bucket: BUCKET });
+    if (storage.multipart === undefined) {
+      throw new Error("expected multipart capability");
+    }
+    const objectKey = "objects/multipart-precondition-failed";
+    const session = await storage.multipart.createMultipartUpload({
+      objectKey,
+      contentType: "text/plain",
+    });
+    const [target] = await storage.multipart.prepareMultipartParts({
+      objectKey,
+      sessionId: session.sessionId,
+      parts: [{ partNumber: 1, expectedSize: 1 }],
+      expiresAt: futureExpiry(),
+    });
+    if (target === undefined) {
+      throw new Error("expected multipart part target");
+    }
+    const receipt = await executeMultipartPart({
+      storage,
+      target,
+      objectKey,
+      sessionId: session.sessionId,
+      contentType: "text/plain",
+      body: new Blob([new Uint8Array([1])]).stream(),
+    });
+    const existing = new Uint8Array([9, 8, 7]);
+    fixture.objects.set(objectKey, {
+      body: existing,
+      contentType: "text/plain",
+    });
+    fixture.multipartAbortFailureKeys.add(objectKey);
+
+    await expect(
+      storage.multipart.completeMultipartUpload({
+        objectKey,
+        sessionId: session.sessionId,
+        parts: [{ partNumber: 1, etag: receipt.etag }],
+      }),
+    ).rejects.toMatchObject({ code: "STORAGE_UNAVAILABLE" });
+    expect(fixture.multipartUploads.has(session.sessionId)).toBe(true);
+
+    fixture.multipartAbortFailureKeys.delete(objectKey);
+    await expect(
+      storage.multipart.completeMultipartUpload({
+        objectKey,
+        sessionId: session.sessionId,
+        parts: [{ partNumber: 1, etag: receipt.etag }],
+      }),
+    ).resolves.toBeUndefined();
+    expect(fixture.objects.get(objectKey)?.body).toEqual(existing);
+    expect(fixture.multipartUploads.has(session.sessionId)).toBe(false);
   });
 
   it("does not classify bucket or generic 404 failures as absent objects", async () => {
@@ -307,6 +482,24 @@ async function executeDownload(input: DirectDownloadTransferInput) {
   };
 }
 
+async function executeMultipartPart(
+  input: MultipartPartTransferInput,
+): Promise<{ readonly etag: string }> {
+  if (input.target.kind !== "direct") {
+    throw new Error("expected direct multipart target");
+  }
+  const response = await fetch(input.target.url, {
+    method: input.target.method,
+    headers: input.target.headers,
+    body: await new Response(input.body).arrayBuffer(),
+  });
+  const etag = response.headers.get("etag");
+  if (!response.ok || etag === null) {
+    throw new Error(`S3 fixture part upload failed with ${response.status}.`);
+  }
+  return { etag };
+}
+
 interface StoredObject {
   readonly body: Uint8Array;
   readonly contentType: string;
@@ -314,6 +507,17 @@ interface StoredObject {
 
 class S3HttpFixture {
   readonly objects = new Map<string, StoredObject>();
+  readonly multipartAbortFailureKeys = new Set<string>();
+  readonly multipartCompletionConflictKeys = new Set<string>();
+  readonly multipartUnknownConflictKeys = new Set<string>();
+  readonly multipartUploads = new Map<
+    string,
+    {
+      readonly key: string;
+      readonly contentType: string;
+      readonly parts: Map<number, StoredObject & { readonly etag: string }>;
+    }
+  >();
   bucketHeadCount = 0;
   private bucketMissing = false;
   private server: Server | undefined;
@@ -362,6 +566,102 @@ class S3HttpFixture {
     const key = decodeURIComponent(url.pathname.slice(`/${BUCKET}/`.length));
     if (key === "objects/fail") {
       writeS3Error(response, 503, "ServiceUnavailable");
+      return;
+    }
+    const uploadId = url.searchParams.get("uploadId");
+    const partNumber = url.searchParams.get("partNumber");
+    if (request.method === "POST" && url.searchParams.has("uploads")) {
+      const id = `fixture-upload-${this.multipartUploads.size + 1}`;
+      this.multipartUploads.set(id, {
+        key,
+        contentType: String(request.headers["content-type"] ?? ""),
+        parts: new Map(),
+      });
+      response.writeHead(200, { "content-type": "application/xml" });
+      response.end(
+        `<InitiateMultipartUploadResult><Bucket>${BUCKET}</Bucket><Key>${key}</Key><UploadId>${id}</UploadId></InitiateMultipartUploadResult>`,
+      );
+      return;
+    }
+    if (request.method === "PUT" && uploadId !== null && partNumber !== null) {
+      const session = this.multipartUploads.get(uploadId);
+      const number = Number(partNumber);
+      if (
+        session === undefined ||
+        session.key !== key ||
+        !Number.isInteger(number)
+      ) {
+        writeS3Error(response, 404, "NoSuchUpload");
+        return;
+      }
+      const body = await readRequest(request);
+      const etag = `"${createHash("md5").update(body).digest("hex")}"`;
+      session.parts.set(number, {
+        body,
+        contentType: session.contentType,
+        etag,
+      });
+      response.writeHead(200, { etag });
+      response.end();
+      return;
+    }
+    if (request.method === "POST" && uploadId !== null) {
+      const session = this.multipartUploads.get(uploadId);
+      if (session === undefined || session.key !== key) {
+        writeS3Error(response, 404, "NoSuchUpload");
+        return;
+      }
+      if (this.multipartCompletionConflictKeys.has(key)) {
+        writeS3Error(response, 409, "ConditionalRequestConflict");
+        return;
+      }
+      if (this.multipartUnknownConflictKeys.has(key)) {
+        writeS3Error(response, 409, "Conflict");
+        return;
+      }
+      if (request.headers["if-none-match"] !== "*" || this.objects.has(key)) {
+        writeS3Error(response, 412, "PreconditionFailed");
+        return;
+      }
+      const bodyText = new TextDecoder().decode(await readRequest(request));
+      const requested = [...bodyText.matchAll(/<Part>([\s\S]*?)<\/Part>/gu)];
+      const bodies = requested.map((match, index) => {
+        const content = match[1] ?? "";
+        const number = Number(
+          content.match(/<PartNumber>(\d+)<\/PartNumber>/u)?.[1],
+        );
+        const part = session.parts.get(number);
+        const etag = content
+          .match(/<ETag>([^<]+)<\/ETag>/u)?.[1]
+          ?.replaceAll("&quot;", '"');
+        if (number !== index + 1 || part === undefined || part.etag !== etag) {
+          throw new Error("fixture multipart receipt mismatch");
+        }
+        return part.body;
+      });
+      const size = bodies.reduce((total, body) => total + body.byteLength, 0);
+      const body = new Uint8Array(size);
+      let offset = 0;
+      for (const part of bodies) {
+        body.set(part, offset);
+        offset += part.byteLength;
+      }
+      this.objects.set(key, { body, contentType: session.contentType });
+      this.multipartUploads.delete(uploadId);
+      response.writeHead(200, { "content-type": "application/xml" });
+      response.end(
+        `<CompleteMultipartUploadResult><ETag>"complete"</ETag></CompleteMultipartUploadResult>`,
+      );
+      return;
+    }
+    if (request.method === "DELETE" && uploadId !== null) {
+      if (this.multipartAbortFailureKeys.has(key)) {
+        writeS3Error(response, 503, "ServiceUnavailable");
+        return;
+      }
+      this.multipartUploads.delete(uploadId);
+      response.writeHead(204);
+      response.end();
       return;
     }
     if (request.method === "PUT") {

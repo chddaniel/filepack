@@ -1,6 +1,6 @@
 # ADR 0010 — v0 ships a headless browser client
 
-- Status: accepted
+- Status: accepted; amended by ADR 0031
 - Date: 2026-07-28
 - Decision register: D-010
 

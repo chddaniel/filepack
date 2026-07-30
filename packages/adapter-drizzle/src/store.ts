@@ -6,6 +6,7 @@ import {
   type FileId,
   type FileRecordStore,
   type IsoTimestamp,
+  type MultipartPartReceipt,
   type ObjectCleanupClaim,
   type ObjectCleanupTarget,
   type ObjectKey,
@@ -24,10 +25,12 @@ import {
   filepackObjectCleanup,
   filepackRecordsSchema,
   filepackUploadAttempts,
+  filepackUploadParts,
 } from "./schema.js";
 
 type FileRow = typeof filepackFiles.$inferSelect;
 type AttemptRow = typeof filepackUploadAttempts.$inferSelect;
+type PartRow = typeof filepackUploadParts.$inferSelect;
 type CleanupReason = ObjectCleanupClaim["reason"];
 
 /**
@@ -84,6 +87,19 @@ class DrizzleAdapter<
         createdAt: input.attempt.createdAt,
         expiresAt: input.attempt.expiresAt,
         deleteAfter: input.attempt.deleteAfter,
+        transferKind: input.attempt.transferKind,
+        multipartSessionId:
+          input.attempt.transferKind === "multipart"
+            ? (input.attempt.multipartSessionId ?? null)
+            : null,
+        partSize:
+          input.attempt.transferKind === "multipart"
+            ? input.attempt.partSize
+            : null,
+        partCount:
+          input.attempt.transferKind === "multipart"
+            ? input.attempt.partCount
+            : null,
       });
     });
   }
@@ -102,7 +118,10 @@ class DrizzleAdapter<
       return null;
     }
     if (attempt.status === "active") {
-      return { state: "active", attempt: toActiveAttempt(attempt) };
+      return {
+        state: "active",
+        attempt: toActiveAttempt(attempt, await this.findParts(attempt.id)),
+      };
     }
     if (attempt.status === "completed") {
       return {
@@ -126,7 +145,127 @@ class DrizzleAdapter<
         eq(filepackUploadAttempts.status, "active"),
       ),
     );
-    return attempt === undefined ? null : toActiveAttempt(attempt);
+    return attempt === undefined
+      ? null
+      : toActiveAttempt(attempt, await this.findParts(attempt.id));
+  }
+
+  async attachMultipartSession(input: {
+    readonly attemptId: UploadAttemptId;
+    readonly ownerId: string;
+    readonly sessionId: string;
+  }): Promise<AttemptForCompletion> {
+    return this.db.transaction(async (tx) => {
+      let [attempt] = await tx
+        .select()
+        .from(filepackUploadAttempts)
+        .where(eq(filepackUploadAttempts.id, input.attemptId))
+        .limit(1)
+        .for("update");
+      if (attempt === undefined || attempt.ownerId !== input.ownerId) {
+        return null;
+      }
+      if (attempt.status === "completed") {
+        return {
+          state: "completed" as const,
+          file: await requireReadyFile(tx, attempt.fileId),
+        };
+      }
+      if (attempt.status !== "active") {
+        return {
+          state: "terminal" as const,
+          status: attempt.status,
+          cleanup: cleanupTarget(attempt, attempt.status),
+        };
+      }
+      if (
+        attempt.transferKind !== "multipart" ||
+        input.sessionId.length === 0
+      ) {
+        throw new Error("Attempt cannot attach a multipart session.");
+      }
+      if (attempt.multipartSessionId === null) {
+        const [updated] = await tx
+          .update(filepackUploadAttempts)
+          .set({ multipartSessionId: input.sessionId })
+          .where(eq(filepackUploadAttempts.id, attempt.id))
+          .returning();
+        if (updated === undefined) {
+          throw new Error("Multipart session attachment failed.");
+        }
+        attempt = updated;
+      }
+      return {
+        state: "active" as const,
+        attempt: toActiveAttempt(attempt, await findParts(tx, attempt.id)),
+      };
+    });
+  }
+
+  async recordMultipartParts(input: {
+    readonly attemptId: UploadAttemptId;
+    readonly ownerId: string;
+    readonly parts: readonly MultipartPartReceipt[];
+  }): Promise<AttemptForCompletion> {
+    return this.db.transaction(async (tx) => {
+      const [attempt] = await tx
+        .select()
+        .from(filepackUploadAttempts)
+        .where(eq(filepackUploadAttempts.id, input.attemptId))
+        .limit(1)
+        .for("update");
+      if (attempt === undefined || attempt.ownerId !== input.ownerId) {
+        return null;
+      }
+      if (attempt.status === "completed") {
+        return {
+          state: "completed" as const,
+          file: await requireReadyFile(tx, attempt.fileId),
+        };
+      }
+      if (attempt.status !== "active") {
+        return {
+          state: "terminal" as const,
+          status: attempt.status,
+          cleanup: cleanupTarget(attempt, attempt.status),
+        };
+      }
+      if (
+        attempt.transferKind !== "multipart" ||
+        attempt.multipartSessionId === null ||
+        attempt.partCount === null
+      ) {
+        throw new Error("Attempt has no attached multipart session.");
+      }
+      for (const part of input.parts) {
+        validatePartReceipt(part, attempt.partCount);
+        const [existing] = await tx
+          .select()
+          .from(filepackUploadParts)
+          .where(
+            and(
+              eq(filepackUploadParts.attemptId, attempt.id),
+              eq(filepackUploadParts.partNumber, part.partNumber),
+            ),
+          )
+          .limit(1);
+        if (existing !== undefined && existing.etag !== part.etag) {
+          throw new FilepackError("UPLOAD_PART_CONFLICT");
+        }
+        if (existing === undefined) {
+          await tx.insert(filepackUploadParts).values({
+            attemptId: attempt.id,
+            partNumber: part.partNumber,
+            etag: part.etag,
+            createdAt: new Date().toISOString(),
+          });
+        }
+      }
+      return {
+        state: "active" as const,
+        attempt: toActiveAttempt(attempt, await findParts(tx, attempt.id)),
+      };
+    });
   }
 
   async completeAttempt(input: {
@@ -327,7 +466,10 @@ class DrizzleAdapter<
         return null;
       }
       const [attempt] = await tx
-        .select({ deleteAfter: filepackUploadAttempts.deleteAfter })
+        .select({
+          deleteAfter: filepackUploadAttempts.deleteAfter,
+          multipartSessionId: filepackUploadAttempts.multipartSessionId,
+        })
         .from(filepackUploadAttempts)
         .where(eq(filepackUploadAttempts.fileId, existing.id))
         .limit(1);
@@ -342,11 +484,16 @@ class DrizzleAdapter<
           file.objectKey,
           "file_deleted",
           deleteAfter,
+          attempt.multipartSessionId,
           input.deletedAt,
         );
         return {
           file,
-          cleanup: deletedCleanup(file.objectKey, deleteAfter),
+          cleanup: deletedCleanup(
+            file.objectKey,
+            deleteAfter,
+            attempt.multipartSessionId,
+          ),
         };
       }
       const [deleted] = await tx
@@ -366,12 +513,17 @@ class DrizzleAdapter<
         existing.objectKey,
         "file_deleted",
         deleteAfter,
+        attempt.multipartSessionId,
         input.deletedAt,
       );
       const file = toDeletedFile(deleted);
       return {
         file,
-        cleanup: deletedCleanup(file.objectKey, deleteAfter),
+        cleanup: deletedCleanup(
+          file.objectKey,
+          deleteAfter,
+          attempt.multipartSessionId,
+        ),
       };
     });
   }
@@ -536,6 +688,12 @@ class DrizzleAdapter<
   private async requireReadyFile(fileId: FileId): Promise<ReadyFileRecord> {
     return requireReadyFile(this.db, fileId);
   }
+
+  private async findParts(
+    attemptId: UploadAttemptId,
+  ): Promise<readonly PartRow[]> {
+    return findParts(this.db, attemptId);
+  }
 }
 
 /**
@@ -587,6 +745,7 @@ async function terminateActive<TQueryResult extends PgQueryResultHKT>(
     attempt.objectKey,
     reason,
     toIso(attempt.deleteAfter),
+    attempt.multipartSessionId,
     terminatedAt,
   );
 }
@@ -596,6 +755,7 @@ async function enqueueCleanup<TQueryResult extends PgQueryResultHKT>(
   objectKey: ObjectKey | null,
   reason: CleanupReason,
   deleteAfter: IsoTimestamp,
+  multipartSessionId: string | null,
   createdAt: IsoTimestamp,
 ): Promise<void> {
   if (objectKey === null) {
@@ -603,7 +763,13 @@ async function enqueueCleanup<TQueryResult extends PgQueryResultHKT>(
   }
   await tx
     .insert(filepackObjectCleanup)
-    .values({ objectKey, reason, deleteAfter, createdAt })
+    .values({
+      objectKey,
+      reason,
+      deleteAfter,
+      multipartSessionId,
+      createdAt,
+    })
     .onConflictDoNothing({ target: filepackObjectCleanup.objectKey });
 }
 
@@ -622,15 +788,18 @@ async function requireReadyFile<TQueryResult extends PgQueryResultHKT>(
   return toReadyFile(file);
 }
 
-function toActiveAttempt(row: AttemptRow): ActiveUploadAttempt {
+function toActiveAttempt(
+  row: AttemptRow,
+  parts: readonly PartRow[],
+): ActiveUploadAttempt {
   if (row.status !== "active") {
     throw new Error("Upload attempt is not active.");
   }
-  return {
+  const common = {
     id: row.id,
     fileId: row.fileId,
     ownerId: row.ownerId,
-    status: "active",
+    status: "active" as const,
     objectKey: row.objectKey,
     expectedContentType: row.expectedContentType,
     expectedSize: row.expectedSize,
@@ -638,6 +807,36 @@ function toActiveAttempt(row: AttemptRow): ActiveUploadAttempt {
     expiresAt: toIso(row.expiresAt),
     deleteAfter: toIso(row.deleteAfter),
   };
+  if (row.transferKind === "single") {
+    return { ...common, transferKind: "single" };
+  }
+  if (row.partSize === null || row.partCount === null) {
+    throw new Error("Multipart attempt has invalid geometry.");
+  }
+  return {
+    ...common,
+    transferKind: "multipart",
+    partSize: row.partSize,
+    partCount: row.partCount,
+    ...(row.multipartSessionId === null
+      ? {}
+      : { multipartSessionId: row.multipartSessionId }),
+    completedParts: parts.map((part) => ({
+      partNumber: part.partNumber,
+      etag: part.etag,
+    })),
+  };
+}
+
+async function findParts<TQueryResult extends PgQueryResultHKT>(
+  db: DrizzlePgDatabase<TQueryResult>,
+  attemptId: UploadAttemptId,
+): Promise<readonly PartRow[]> {
+  return db
+    .select()
+    .from(filepackUploadParts)
+    .where(eq(filepackUploadParts.attemptId, attemptId))
+    .orderBy(asc(filepackUploadParts.partNumber));
 }
 
 function toReadyFile(row: FileRow): ReadyFileRecord {
@@ -785,14 +984,23 @@ function cleanupTarget(
           ? "upload_expired"
           : "upload_failed",
     deleteAfter: toIso(attempt.deleteAfter),
+    ...(attempt.multipartSessionId === null
+      ? {}
+      : { multipartSessionId: attempt.multipartSessionId }),
   };
 }
 
 function deletedCleanup(
   objectKey: ObjectKey,
   deleteAfter: IsoTimestamp,
+  multipartSessionId: string | null,
 ): ObjectCleanupTarget {
-  return { objectKey, reason: "file_deleted", deleteAfter };
+  return {
+    objectKey,
+    reason: "file_deleted",
+    deleteAfter,
+    ...(multipartSessionId === null ? {} : { multipartSessionId }),
+  };
 }
 
 function cleanupReason(status: TerminalAttemptStatus): CleanupReason {
@@ -815,7 +1023,26 @@ function toCleanupClaim(
     deleteAfter: toIso(row.deleteAfter),
     leaseExpiresAt,
     ...(row.sealedAt === null ? {} : { sealedAt: toIso(row.sealedAt) }),
+    ...(row.multipartSessionId === null
+      ? {}
+      : { multipartSessionId: row.multipartSessionId }),
   };
+}
+
+function validatePartReceipt(
+  part: MultipartPartReceipt,
+  partCount: number,
+): void {
+  if (
+    !Number.isSafeInteger(part.partNumber) ||
+    part.partNumber < 1 ||
+    part.partNumber > partCount ||
+    typeof part.etag !== "string" ||
+    part.etag.length === 0 ||
+    part.etag.length > 1_024
+  ) {
+    throw new FilepackError("UPLOAD_PART_INVALID");
+  }
 }
 
 function validateLease(now: IsoTimestamp, leaseExpiresAt: IsoTimestamp): void {

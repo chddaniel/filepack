@@ -1,7 +1,7 @@
 # Filepack security
 
 > Status: core validation, record adapters, storage adapters, and Web handler
-> are implemented through D-029.
+> are implemented through D-032 M5A.
 
 ## Trust boundary
 
@@ -11,7 +11,8 @@ operations accept a trusted host actor, validate route input, authorize
 operations, create object keys, and verify storage objects before readiness.
 M4 adds the handler authentication and serialization boundary.
 
-Storage credentials never enter the browser. Upload and download targets are
+Storage credentials, object keys, and multipart session IDs never enter public
+browser responses. Upload, part, and download targets are
 temporary bearer capabilities, not file identity.
 
 Handler download capabilities are single-purpose and object-bound. Only
@@ -22,6 +23,12 @@ Local upload capability travels only in `x-filepack-upload-capability`, not in
 the URL. Before accepting bytes, the handler requires the attempt to remain
 active and the declared content type to match. Storage independently validates
 capability binding and expiry.
+
+Local multipart capabilities also bind the attempt object, session, part
+number, exact expected size, content type, and expiry. S3/R2 part signatures
+bind the provider session and part number. Only trusted server code can create,
+complete, or abort a multipart session. Safe status exposes completed part
+numbers only.
 
 Control routes call the host auth hook exactly once. Capability transfer routes
 do not call it. Handler JSON has fixed input fields and a 2 MiB body limit.
@@ -45,6 +52,8 @@ stream makes publication fail.
 
 S3-compatible upload signatures include `Content-Type` and
 `If-None-Match: *`. Direct download signatures include attachment disposition.
+Multipart completion includes a create-only final-publication condition. Core
+then inspects exact size and MIME before the record becomes ready.
 Provider secret keys and authorization headers never enter target data.
 Trusted sealing uses server credentials to overwrite the exact key with a
 zero-byte marker. Browser capabilities cannot invoke this operation.
@@ -70,6 +79,7 @@ records nor sessions; extra actor fields are available only to host hooks.
 | Operation                         | Rule                                                                                              |
 | --------------------------------- | ------------------------------------------------------------------------------------------------- |
 | Create upload plan                | Authenticated actor; then route `authorizeUpload` after input validation                          |
+| Status / prepare / record parts   | Authenticated actor whose id owns the attempt                                                     |
 | Complete / abort attempt          | Authenticated actor whose id owns the attempt                                                     |
 | List files                        | Authenticated actor; records filtered by derived `ownerId`                                        |
 | Read metadata / download / delete | Owner by default; `authorizeFile` may explicitly allow                                            |
@@ -117,6 +127,9 @@ authenticated delivery, sanitization, CSP, and scanning boundary themselves.
 | Guessed file or attempt id             | Prevent: implementation must use cryptographically random opaque IDs; authorization still required                        |
 | Another user's file access             | Prevent: authenticated owner default and explicit file-access hook                                                        |
 | Expired/replayed upload target         | Prevent: short expiry, create-only PUT, and terminal marker retained through settlement                                   |
+| Forged or conflicting part receipt     | Prevent: owner scope, strict part bounds, durable same-ETag idempotency, conflict rejection, provider validation          |
+| Exposed provider multipart authority   | Prevent: public responses omit session IDs; completion and abort remain server-only                                       |
+| Abandoned multipart storage cost       | Mitigate: attempt expiry, durable abort cleanup, provider lifecycle backup, and host quota                                |
 | Arbitrary object key / overwrite       | Prevent: server-generated unique attempt key and signed `If-None-Match: *`                                                |
 | Foreign completion / abort             | Prevent: attempt-owner authorization and terminal state checks                                                            |
 | Malicious file name / header injection | Prevent: never interpolate raw names into headers; use safe attachment filename encoding and generated fallback           |

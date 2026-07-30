@@ -14,8 +14,15 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { FilepackError, type ObjectStorage } from "@filepack/core";
-import { objectStorageContract } from "@filepack/core/testing";
+import {
+  FilepackError,
+  type MultipartObjectStorage,
+  type ObjectStorage,
+} from "@filepack/core";
+import {
+  multipartObjectStorageContract,
+  objectStorageContract,
+} from "@filepack/core/testing";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { localAdapter } from "../src/index.js";
@@ -39,6 +46,27 @@ describe("local ObjectStorage contract", () => {
   })) {
     it(contractCase.name, contractCase.run);
   }
+  for (const contractCase of multipartObjectStorageContract({
+    createStorage: () => localAdapter({ directory }),
+    async uploadPart(input) {
+      if (
+        input.target.kind !== "handler" ||
+        input.storage.multipart === undefined
+      ) {
+        throw new Error("expected handler multipart target");
+      }
+      return input.storage.multipart.writeMultipartPart({
+        capability: input.target.capability,
+        objectKey: input.objectKey,
+        sessionId: input.sessionId,
+        partNumber: input.target.partNumber,
+        contentType: input.contentType,
+        body: input.body,
+      });
+    },
+  })) {
+    it(contractCase.name, contractCase.run);
+  }
 });
 
 describe("local storage security and recovery", () => {
@@ -46,6 +74,336 @@ describe("local storage security and recovery", () => {
     expect(() => localAdapter({ directory: "relative/path" })).toThrowError(
       FilepackError,
     );
+  });
+
+  it("persists multipart sessions and completed parts across restart", async () => {
+    const first = localAdapter({ directory });
+    if (first.multipart === undefined) {
+      throw new Error("expected multipart capability");
+    }
+    const session = await first.multipart.createMultipartUpload({
+      objectKey: "objects/restart-multipart",
+      contentType: "text/plain",
+    });
+    const [firstTarget] = await first.multipart.prepareMultipartParts({
+      objectKey: "objects/restart-multipart",
+      sessionId: session.sessionId,
+      parts: [{ partNumber: 1, expectedSize: 2 }],
+      expiresAt: futureExpiry(),
+    });
+    if (firstTarget?.kind !== "handler") {
+      throw new Error("expected local part target");
+    }
+    const firstReceipt = await first.multipart.writeMultipartPart({
+      capability: firstTarget.capability,
+      objectKey: "objects/restart-multipart",
+      sessionId: session.sessionId,
+      partNumber: 1,
+      contentType: "text/plain",
+      body: streamBytes(new Uint8Array([1, 2])),
+    });
+
+    const restarted = localAdapter({ directory });
+    if (restarted.multipart === undefined) {
+      throw new Error("expected restarted multipart capability");
+    }
+    const [secondTarget] = await restarted.multipart.prepareMultipartParts({
+      objectKey: "objects/restart-multipart",
+      sessionId: session.sessionId,
+      parts: [{ partNumber: 2, expectedSize: 1 }],
+      expiresAt: futureExpiry(),
+    });
+    if (secondTarget?.kind !== "handler") {
+      throw new Error("expected restarted local part target");
+    }
+    const secondReceipt = await restarted.multipart.writeMultipartPart({
+      capability: secondTarget.capability,
+      objectKey: "objects/restart-multipart",
+      sessionId: session.sessionId,
+      partNumber: 2,
+      contentType: "text/plain",
+      body: streamBytes(new Uint8Array([3])),
+    });
+    await restarted.multipart.completeMultipartUpload({
+      objectKey: "objects/restart-multipart",
+      sessionId: session.sessionId,
+      parts: [
+        { partNumber: 1, etag: firstReceipt.etag },
+        { partNumber: 2, etag: secondReceipt.etag },
+      ],
+    });
+    await expect(
+      restarted.inspectObject({ objectKey: "objects/restart-multipart" }),
+    ).resolves.toEqual({ size: 3, contentType: "text/plain" });
+  });
+
+  it("cleans a stale session when restart finds the exact completed object", async () => {
+    const objectKey = "objects/restart-completed-multipart";
+    const bytes = new Uint8Array([1, 2, 3]);
+    const publisher = localAdapter({ directory });
+    const singleCapability = await prepareUpload(publisher, objectKey);
+    await publisher.writeObject({
+      capability: singleCapability,
+      contentType: "text/plain",
+      body: streamBytes(bytes),
+    });
+
+    const multipart = localAdapter({ directory }).multipart;
+    if (multipart === undefined) {
+      throw new Error("expected multipart capability");
+    }
+    const session = await multipart.createMultipartUpload({
+      objectKey,
+      contentType: "text/plain",
+    });
+    const receipt = await writeLocalPart(multipart, {
+      objectKey,
+      sessionId: session.sessionId,
+      partNumber: 1,
+      bytes,
+    });
+
+    const restarted = localAdapter({ directory });
+    if (restarted.multipart === undefined) {
+      throw new Error("expected restarted multipart capability");
+    }
+    await restarted.multipart.completeMultipartUpload({
+      objectKey,
+      sessionId: session.sessionId,
+      parts: [{ partNumber: 1, etag: receipt.etag }],
+    });
+    await expect(readLocalObject(restarted, objectKey)).resolves.toEqual(bytes);
+    await expect(
+      restarted.multipart.prepareMultipartParts({
+        objectKey,
+        sessionId: session.sessionId,
+        parts: [{ partNumber: 1, expectedSize: bytes.byteLength }],
+        expiresAt: futureExpiry(),
+      }),
+    ).rejects.toMatchObject({ code: "UPLOAD_CONFLICT" });
+  });
+
+  it("recovers after publication when partial cleanup removed required parts", async () => {
+    const objectKey = "objects/multipart-partial-cleanup";
+    const bytes = new Uint8Array([4, 5, 6]);
+    const storage = localAdapter({ directory });
+    if (storage.multipart === undefined) {
+      throw new Error("expected multipart capability");
+    }
+    const session = await storage.multipart.createMultipartUpload({
+      objectKey,
+      contentType: "text/plain",
+    });
+    const receipt = await writeLocalPart(storage.multipart, {
+      objectKey,
+      sessionId: session.sessionId,
+      partNumber: 1,
+      bytes,
+    });
+    const digest = createHash("sha256").update(session.sessionId).digest("hex");
+    const partPath = join(directory, `multipart-${digest}-part-1.bin`);
+    const blockedCleanupPath = join(
+      directory,
+      `multipart-${digest}-part-99999.bin`,
+    );
+    await mkdir(blockedCleanupPath);
+
+    await expect(
+      storage.multipart.completeMultipartUpload({
+        objectKey,
+        sessionId: session.sessionId,
+        parts: [{ partNumber: 1, etag: receipt.etag }],
+      }),
+    ).rejects.toMatchObject({ code: "STORAGE_UNAVAILABLE" });
+    await expect(readLocalObject(storage, objectKey)).resolves.toEqual(bytes);
+    await expect(access(partPath)).rejects.toMatchObject({ code: "ENOENT" });
+
+    await rm(blockedCleanupPath, { recursive: true });
+    const restarted = localAdapter({ directory });
+    if (restarted.multipart === undefined) {
+      throw new Error("expected restarted multipart capability");
+    }
+    await expect(
+      restarted.multipart.completeMultipartUpload({
+        objectKey,
+        sessionId: session.sessionId,
+        parts: [{ partNumber: 1, etag: receipt.etag }],
+      }),
+    ).resolves.toBeUndefined();
+    await expect(readLocalObject(restarted, objectKey)).resolves.toEqual(bytes);
+    await expect(
+      restarted.multipart.prepareMultipartParts({
+        objectKey,
+        sessionId: session.sessionId,
+        parts: [{ partNumber: 1, expectedSize: bytes.byteLength }],
+        expiresAt: futureExpiry(),
+      }),
+    ).rejects.toMatchObject({ code: "UPLOAD_CONFLICT" });
+  });
+
+  it("preserves an unrelated existing object when multipart completion collides", async () => {
+    const objectKey = "objects/multipart-existing-object";
+    const existing = new Uint8Array([9, 9, 9]);
+    const storage = localAdapter({ directory });
+    const singleCapability = await prepareUpload(storage, objectKey);
+    await storage.writeObject({
+      capability: singleCapability,
+      contentType: "text/plain",
+      body: streamBytes(existing),
+    });
+    if (storage.multipart === undefined) {
+      throw new Error("expected multipart capability");
+    }
+    const session = await storage.multipart.createMultipartUpload({
+      objectKey,
+      contentType: "text/plain",
+    });
+    const receipt = await writeLocalPart(storage.multipart, {
+      objectKey,
+      sessionId: session.sessionId,
+      partNumber: 1,
+      bytes: new Uint8Array([1, 2, 3]),
+    });
+
+    await expect(
+      storage.multipart.completeMultipartUpload({
+        objectKey,
+        sessionId: session.sessionId,
+        parts: [{ partNumber: 1, etag: receipt.etag }],
+      }),
+    ).rejects.toMatchObject({ code: "UPLOAD_CONFLICT" });
+    await expect(readLocalObject(storage, objectKey)).resolves.toEqual(
+      existing,
+    );
+    await expect(
+      storage.multipart.prepareMultipartParts({
+        objectKey,
+        sessionId: session.sessionId,
+        parts: [{ partNumber: 1, expectedSize: 3 }],
+        expiresAt: futureExpiry(),
+      }),
+    ).resolves.toHaveLength(1);
+  });
+
+  it("propagates multipart removal failures and revokes targets after retry", async () => {
+    const objectKey = "objects/multipart-abort-retry";
+    const storage = localAdapter({ directory });
+    if (storage.multipart === undefined) {
+      throw new Error("expected multipart capability");
+    }
+    const session = await storage.multipart.createMultipartUpload({
+      objectKey,
+      contentType: "text/plain",
+    });
+    await writeLocalPart(storage.multipart, {
+      objectKey,
+      sessionId: session.sessionId,
+      partNumber: 1,
+      bytes: new Uint8Array([1]),
+    });
+    const [lateTarget] = await storage.multipart.prepareMultipartParts({
+      objectKey,
+      sessionId: session.sessionId,
+      parts: [{ partNumber: 2, expectedSize: 1 }],
+      expiresAt: futureExpiry(),
+    });
+    if (lateTarget?.kind !== "handler") {
+      throw new Error("expected late handler target");
+    }
+    const digest = createHash("sha256").update(session.sessionId).digest("hex");
+    const partPath = join(directory, `multipart-${digest}-part-1.bin`);
+    await rm(partPath);
+    await mkdir(partPath);
+
+    await expect(
+      storage.multipart.abortMultipartUpload({
+        objectKey,
+        sessionId: session.sessionId,
+      }),
+    ).rejects.toMatchObject({ code: "STORAGE_UNAVAILABLE" });
+    await rm(partPath, { recursive: true });
+    await expect(
+      storage.multipart.abortMultipartUpload({
+        objectKey,
+        sessionId: session.sessionId,
+      }),
+    ).resolves.toBeUndefined();
+    await expect(
+      storage.multipart.writeMultipartPart({
+        capability: lateTarget.capability,
+        objectKey,
+        sessionId: session.sessionId,
+        partNumber: 2,
+        contentType: "text/plain",
+        body: streamBytes(new Uint8Array([2])),
+      }),
+    ).rejects.toMatchObject({ code: "UPLOAD_CONFLICT" });
+  });
+
+  it("binds multipart targets to session, MIME type, exact size, and expiry", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const storage = localAdapter({ directory });
+    try {
+      if (storage.multipart === undefined) {
+        throw new Error("expected multipart capability");
+      }
+      const session = await storage.multipart.createMultipartUpload({
+        objectKey: "objects/multipart-binding",
+        contentType: "text/plain",
+      });
+      const [target] = await storage.multipart.prepareMultipartParts({
+        objectKey: "objects/multipart-binding",
+        sessionId: session.sessionId,
+        parts: [{ partNumber: 1, expectedSize: 2 }],
+        expiresAt: new Date(Date.now() + 1_000).toISOString(),
+      });
+      if (target?.kind !== "handler") {
+        throw new Error("expected handler target");
+      }
+      await expect(
+        storage.multipart.writeMultipartPart({
+          capability: target.capability,
+          objectKey: "objects/other",
+          sessionId: session.sessionId,
+          partNumber: 1,
+          contentType: "text/plain",
+          body: streamBytes(new Uint8Array([1, 2])),
+        }),
+      ).rejects.toMatchObject({ code: "UPLOAD_CONFLICT" });
+      await expect(
+        storage.multipart.writeMultipartPart({
+          capability: target.capability,
+          objectKey: "objects/multipart-binding",
+          sessionId: session.sessionId,
+          partNumber: 1,
+          contentType: "application/json",
+          body: streamBytes(new Uint8Array([1, 2])),
+        }),
+      ).rejects.toMatchObject({ code: "UPLOAD_CONFLICT" });
+      await expect(
+        storage.multipart.writeMultipartPart({
+          capability: target.capability,
+          objectKey: "objects/multipart-binding",
+          sessionId: session.sessionId,
+          partNumber: 1,
+          contentType: "text/plain",
+          body: streamBytes(new Uint8Array([1])),
+        }),
+      ).rejects.toMatchObject({ code: "UPLOAD_PART_INVALID" });
+      vi.advanceTimersByTime(2_000);
+      await expect(
+        storage.multipart.writeMultipartPart({
+          capability: target.capability,
+          objectKey: "objects/multipart-binding",
+          sessionId: session.sessionId,
+          partNumber: 1,
+          contentType: "text/plain",
+          body: streamBytes(new Uint8Array([1, 2])),
+        }),
+      ).rejects.toMatchObject({ code: "UPLOAD_CONFLICT" });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("reports unusable directories without issuing capabilities or leaking rejections", async () => {
@@ -412,6 +770,52 @@ async function prepareUpload(
     throw new Error("Expected local handler target.");
   }
   return target.capability;
+}
+
+async function writeLocalPart(
+  multipart: MultipartObjectStorage,
+  input: {
+    readonly objectKey: string;
+    readonly sessionId: string;
+    readonly partNumber: number;
+    readonly bytes: Uint8Array;
+  },
+): Promise<{ readonly etag: string }> {
+  const [target] = await multipart.prepareMultipartParts({
+    objectKey: input.objectKey,
+    sessionId: input.sessionId,
+    parts: [
+      { partNumber: input.partNumber, expectedSize: input.bytes.byteLength },
+    ],
+    expiresAt: futureExpiry(),
+  });
+  if (target?.kind !== "handler") {
+    throw new Error("Expected local multipart target.");
+  }
+  return multipart.writeMultipartPart({
+    capability: target.capability,
+    objectKey: input.objectKey,
+    sessionId: input.sessionId,
+    partNumber: input.partNumber,
+    contentType: "text/plain",
+    body: streamBytes(input.bytes),
+  });
+}
+
+async function readLocalObject(
+  storage: ObjectStorage,
+  objectKey: string,
+): Promise<Uint8Array> {
+  const target = await storage.prepareDownload({
+    objectKey,
+    contentDisposition: 'attachment; filename="download"',
+    expiresAt: futureExpiry(),
+  });
+  if (target.kind !== "handler") {
+    throw new Error("Expected local download target.");
+  }
+  const opened = await storage.openDownload({ capability: target.capability });
+  return readStream(opened?.body);
 }
 
 function streamBytes(bytes: Uint8Array): ReadableStream<Uint8Array> {

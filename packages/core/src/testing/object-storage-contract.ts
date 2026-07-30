@@ -2,6 +2,7 @@ import type {
   DownloadBody,
   ObjectStorage,
   PreparedDownload,
+  PreparedMultipartPart,
   PreparedUpload,
 } from "../object-storage.js";
 import {
@@ -71,6 +72,26 @@ export type ObjectStorageContractOptions =
   | HandlerObjectStorageContractOptions
   | DirectObjectStorageContractOptions;
 
+/** Input used by a multipart contract fixture to transfer one prepared part. */
+export interface MultipartPartTransferInput {
+  readonly storage: ObjectStorage;
+  readonly target: PreparedMultipartPart;
+  readonly objectKey: string;
+  readonly sessionId: string;
+  readonly contentType: string;
+  readonly body: ReadableStream<Uint8Array>;
+}
+
+/** Configuration accepted by {@link multipartObjectStorageContract}. */
+export interface MultipartObjectStorageContractOptions {
+  /** Creates a fresh multipart-capable adapter for each contract case. */
+  readonly createStorage: () => ObjectStorage;
+  /** Executes direct or handler part transfer and returns its ETag. */
+  readonly uploadPart: (
+    input: MultipartPartTransferInput,
+  ) => Promise<{ readonly etag: string }>;
+}
+
 /**
  * Creates runner-neutral ObjectStorage contract cases for handler or direct
  * delivery. Test runners should register each returned case independently.
@@ -86,6 +107,122 @@ export function objectStorageContract(
       ? handlerCases(options)
       : directCases(options)),
   ];
+}
+
+/** Creates runner-neutral provider-native multipart storage contract cases. */
+export function multipartObjectStorageContract(
+  options: MultipartObjectStorageContractOptions,
+): readonly AdapterContractCase[] {
+  return [
+    {
+      name: "multipart upload prepares bound parts and publishes ordered bytes",
+      async run() {
+        const storage = options.createStorage();
+        const multipart = requireMultipart(storage);
+        const objectKey = "objects/multipart-contract";
+        const firstPartBytes = new Uint8Array(5 * 1024 * 1024);
+        firstPartBytes[0] = 1;
+        const session = await multipart.createMultipartUpload({
+          objectKey,
+          contentType: "text/plain",
+        });
+        const targets = await multipart.prepareMultipartParts({
+          objectKey,
+          sessionId: session.sessionId,
+          parts: [
+            { partNumber: 1, expectedSize: firstPartBytes.byteLength },
+            { partNumber: 2, expectedSize: 2 },
+          ],
+          expiresAt: futureExpiry(),
+        });
+        assertContract(
+          targets.length === 2 &&
+            targets[0]?.partNumber === 1 &&
+            targets[1]?.partNumber === 2,
+          "multipart targets must preserve requested part order",
+        );
+        const first = await options.uploadPart({
+          storage,
+          target: targets[0] as PreparedMultipartPart,
+          objectKey,
+          sessionId: session.sessionId,
+          contentType: "text/plain",
+          body: streamBytes(firstPartBytes),
+        });
+        const second = await options.uploadPart({
+          storage,
+          target: targets[1] as PreparedMultipartPart,
+          objectKey,
+          sessionId: session.sessionId,
+          contentType: "text/plain",
+          body: streamBytes(new Uint8Array([4, 5])),
+        });
+        await multipart.completeMultipartUpload({
+          objectKey,
+          sessionId: session.sessionId,
+          parts: [
+            { partNumber: 1, etag: first.etag },
+            { partNumber: 2, etag: second.etag },
+          ],
+        });
+        const object = await storage.inspectObject({ objectKey });
+        assertContract(
+          object?.size === firstPartBytes.byteLength + 2 &&
+            object.contentType === "text/plain",
+          "multipart completion must publish exact final object facts",
+        );
+      },
+    },
+    {
+      name: "multipart abort is idempotent and removes incomplete authority",
+      async run() {
+        const storage = options.createStorage();
+        const multipart = requireMultipart(storage);
+        const objectKey = "objects/multipart-abort";
+        const session = await multipart.createMultipartUpload({
+          objectKey,
+          contentType: "text/plain",
+        });
+        const [target] = await multipart.prepareMultipartParts({
+          objectKey,
+          sessionId: session.sessionId,
+          parts: [{ partNumber: 1, expectedSize: 1 }],
+          expiresAt: futureExpiry(),
+        });
+        await multipart.abortMultipartUpload({
+          objectKey,
+          sessionId: session.sessionId,
+        });
+        await multipart.abortMultipartUpload({
+          objectKey,
+          sessionId: session.sessionId,
+        });
+        assertContract(
+          target !== undefined,
+          "one part target must be prepared",
+        );
+        await assertContractRejects(
+          options.uploadPart({
+            storage,
+            target,
+            objectKey,
+            sessionId: session.sessionId,
+            contentType: "text/plain",
+            body: streamBytes(new Uint8Array([1])),
+          }),
+          "aborted multipart authority must reject later part publication",
+        );
+      },
+    },
+  ];
+}
+
+function requireMultipart(storage: ObjectStorage) {
+  assertContract(
+    storage.multipart !== undefined,
+    "multipart contract requires multipart capability",
+  );
+  return storage.multipart;
 }
 
 function sealCase(options: ObjectStorageContractOptions): AdapterContractCase {

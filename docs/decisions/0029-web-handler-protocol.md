@@ -1,6 +1,6 @@
 # ADR 0029 — M4 uses one strict Web handler protocol
 
-- Status: accepted
+- Status: accepted; multipart routes amended by ADR 0031
 - Date: 2026-07-29
 - Decision register: D-029
 - Amends: D-005, D-009, D-011, D-018, D-020, D-021, and D-022

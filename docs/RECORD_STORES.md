@@ -1,6 +1,6 @@
 # Filepack record stores
 
-M2 provides two implementations of the `FileRecordStore` contract.
+Filepack provides two implementations of the `FileRecordStore` contract.
 
 ## Memory
 
@@ -35,7 +35,7 @@ const records = drizzleAdapter(db);
 
 The adapter supports transaction-capable Drizzle PostgreSQL drivers only.
 Configure the database with `filepackRecordsSchema` so its type includes the
-three exported tables.
+four exported tables.
 
 ## Migrations
 
@@ -47,10 +47,15 @@ Hosts upgrading an existing M2 schema can apply `d028MigrationSql` or
 `d028MigrationStatements`. This additive migration stores attempt cleanup
 deadlines plus cleanup marker state.
 
+Hosts upgrading a D-028 schema can apply `d031MigrationSql` or
+`d031MigrationStatements`. This additive migration stores the transfer kind,
+multipart session and geometry, durable part receipts, and cleanup session ID.
+
 The fixed tables are:
 
 - `filepack_files`
 - `filepack_upload_attempts`
+- `filepack_upload_parts`
 - `filepack_object_cleanup`
 
 Custom schemas and table mapping are not supported in M2. The host owns backup,
@@ -75,4 +80,6 @@ factory such as `yourAdapter(options)`. Start from
 `packages/adapter-memory/src/index.ts`, then run every shared case exported by
 `fileRecordStoreContract` from `@filepack/core/testing`. The shared suite proves
 the lifecycle, owner isolation, idempotency, cleanup lease, race, and cursor
-requirements. Add database-native tests for provider-specific concurrency.
+requirements. It also proves multipart session compare-and-set and atomic,
+same-ETag-idempotent part receipts. Add database-native tests for
+provider-specific concurrency.

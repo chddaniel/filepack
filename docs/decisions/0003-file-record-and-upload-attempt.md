@@ -1,6 +1,6 @@
 # ADR 0003 — Separate durable file records from temporary upload attempts
 
-- Status: accepted
+- Status: accepted; amended by ADRs 0030 and 0031
 - Date: 2026-07-28
 - Decision register: D-003
 

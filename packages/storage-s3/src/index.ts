@@ -6,18 +6,24 @@
  */
 
 import {
+  AbortMultipartUploadCommand,
+  CompleteMultipartUploadCommand,
+  CreateMultipartUploadCommand,
   DeleteObjectCommand,
   GetObjectCommand,
   HeadBucketCommand,
   HeadObjectCommand,
   PutObjectCommand,
   S3Client,
+  UploadPartCommand,
 } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import {
   FilepackError,
   isFilepackError,
   type IsoTimestamp,
+  type MultipartObjectStorage,
+  type MultipartPartInput,
   type ObjectKey,
   type ObjectStorage,
   type PreparedDownload,
@@ -55,6 +61,7 @@ export interface R2AdapterOptions {
 }
 
 class S3Storage implements ObjectStorage {
+  readonly multipart: MultipartObjectStorage = this;
   private readonly signingClient: S3Client;
 
   constructor(
@@ -215,6 +222,150 @@ class S3Storage implements ObjectStorage {
       throw storageError(cause);
     }
   }
+
+  async createMultipartUpload(input: {
+    readonly objectKey: ObjectKey;
+    readonly contentType: string;
+  }): Promise<{ readonly sessionId: string }> {
+    validateObjectInput(input.objectKey, input.contentType);
+    try {
+      const result = await this.client.send(
+        new CreateMultipartUploadCommand({
+          Bucket: this.bucket,
+          Key: input.objectKey,
+          ContentType: input.contentType,
+        }),
+      );
+      if (result.UploadId === undefined || result.UploadId.length === 0) {
+        throw new Error("S3 returned no multipart upload identifier.");
+      }
+      return { sessionId: result.UploadId };
+    } catch (cause) {
+      throw storageError(cause);
+    }
+  }
+
+  async prepareMultipartParts(input: {
+    readonly objectKey: ObjectKey;
+    readonly sessionId: string;
+    readonly parts: readonly MultipartPartInput[];
+    readonly expiresAt: IsoTimestamp;
+  }): Promise<
+    readonly {
+      readonly partNumber: number;
+      readonly kind: "direct";
+      readonly url: string;
+      readonly method: "PUT";
+      readonly headers: Readonly<Record<string, string>>;
+      readonly expiresAt: IsoTimestamp;
+    }[]
+  > {
+    validateObjectKey(input.objectKey);
+    validateSessionId(input.sessionId);
+    const expiresIn = signedUrlTtl(input.expiresAt);
+    try {
+      return await Promise.all(
+        input.parts.map(async (part) => {
+          validateMultipartPartInput(part);
+          const url = await getSignedUrl(
+            this.signingClient,
+            new UploadPartCommand({
+              Bucket: this.bucket,
+              Key: input.objectKey,
+              UploadId: input.sessionId,
+              PartNumber: part.partNumber,
+            }),
+            { expiresIn },
+          );
+          return {
+            partNumber: part.partNumber,
+            kind: "direct" as const,
+            url,
+            method: "PUT" as const,
+            headers: {},
+            expiresAt: input.expiresAt,
+          };
+        }),
+      );
+    } catch (cause) {
+      throw storageError(cause);
+    }
+  }
+
+  async writeMultipartPart(): Promise<{ readonly etag: string }> {
+    throw new FilepackError("UPLOAD_CONFLICT");
+  }
+
+  async completeMultipartUpload(input: {
+    readonly objectKey: ObjectKey;
+    readonly sessionId: string;
+    readonly parts: readonly {
+      readonly partNumber: number;
+      readonly etag: string;
+    }[];
+  }): Promise<void> {
+    validateObjectKey(input.objectKey);
+    validateSessionId(input.sessionId);
+    validateCompletedParts(input.parts);
+    try {
+      await this.client.send(
+        new CompleteMultipartUploadCommand({
+          Bucket: this.bucket,
+          Key: input.objectKey,
+          UploadId: input.sessionId,
+          IfNoneMatch: "*",
+          MultipartUpload: {
+            Parts: input.parts.map((part) => ({
+              PartNumber: part.partNumber,
+              ETag: part.etag,
+            })),
+          },
+        }),
+      );
+    } catch (cause) {
+      if (isConditionalRequestConflict(cause)) {
+        throw new FilepackError("UPLOAD_ATTEMPT_FAILED", { cause });
+      }
+      if (isPreconditionFailed(cause)) {
+        await this.abortMultipartUpload({
+          objectKey: input.objectKey,
+          sessionId: input.sessionId,
+        });
+        return;
+      }
+      if (isNoSuchUpload(cause)) {
+        const existing = await this.inspectObject({
+          objectKey: input.objectKey,
+        });
+        if (existing !== null) {
+          return;
+        }
+      }
+      throw storageError(cause);
+    }
+  }
+
+  async abortMultipartUpload(input: {
+    readonly objectKey: ObjectKey;
+    readonly sessionId: string;
+  }): Promise<void> {
+    validateObjectKey(input.objectKey);
+    validateSessionId(input.sessionId);
+    try {
+      await this.client.send(
+        new AbortMultipartUploadCommand({
+          Bucket: this.bucket,
+          Key: input.objectKey,
+          UploadId: input.sessionId,
+        }),
+      );
+    } catch (cause) {
+      if (isNoSuchUpload(cause)) {
+        return;
+      }
+      throw storageError(cause);
+    }
+  }
 }
 
 /** Creates direct object storage from a host-configured AWS SDK S3 client. */
@@ -261,6 +412,47 @@ function validateObjectInput(objectKey: ObjectKey, contentType: string): void {
 function validateObjectKey(objectKey: ObjectKey): void {
   if (objectKey.length === 0 || objectKey.includes("\0")) {
     throw new FilepackError("INVALID_CONFIGURATION");
+  }
+}
+
+function validateSessionId(sessionId: string): void {
+  if (
+    sessionId.length === 0 ||
+    sessionId.length > 4_096 ||
+    /[\r\n\0]/u.test(sessionId)
+  ) {
+    throw new FilepackError("INVALID_CONFIGURATION");
+  }
+}
+
+function validateMultipartPartInput(part: MultipartPartInput): void {
+  if (
+    !Number.isSafeInteger(part.partNumber) ||
+    part.partNumber < 1 ||
+    part.partNumber > 10_000 ||
+    !Number.isSafeInteger(part.expectedSize) ||
+    part.expectedSize < 0 ||
+    part.expectedSize > 5 * 1024 * 1024 * 1024
+  ) {
+    throw new FilepackError("UPLOAD_PART_INVALID");
+  }
+}
+
+function validateCompletedParts(
+  parts: readonly { readonly partNumber: number; readonly etag: string }[],
+): void {
+  if (
+    parts.length === 0 ||
+    parts.length > 10_000 ||
+    parts.some(
+      (part, index) =>
+        part.partNumber !== index + 1 ||
+        part.etag.length === 0 ||
+        part.etag.length > 1_024 ||
+        /[\r\n]/u.test(part.etag),
+    )
+  ) {
+    throw new FilepackError("UPLOAD_PART_INVALID");
   }
 }
 
@@ -319,6 +511,28 @@ function isExplicitNoSuchKey(cause: unknown): boolean {
 function isHeadObjectNotFound(cause: unknown): boolean {
   const error = s3Error(cause);
   return error?.name === "NotFound" && error.$metadata?.httpStatusCode === 404;
+}
+
+function isNoSuchUpload(cause: unknown): boolean {
+  const error = s3Error(cause);
+  return error?.name === "NoSuchUpload" || error?.Code === "NoSuchUpload";
+}
+
+function isConditionalRequestConflict(cause: unknown): boolean {
+  const error = s3Error(cause);
+  return (
+    error?.name === "ConditionalRequestConflict" ||
+    error?.Code === "ConditionalRequestConflict"
+  );
+}
+
+function isPreconditionFailed(cause: unknown): boolean {
+  const error = s3Error(cause);
+  return (
+    error?.$metadata?.httpStatusCode === 412 ||
+    error?.name === "PreconditionFailed" ||
+    error?.Code === "PreconditionFailed"
+  );
 }
 
 function storageError(cause: unknown): FilepackError {

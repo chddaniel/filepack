@@ -2,7 +2,8 @@
 
 Framework-agnostic file upload infrastructure. Filepack gives applications
 upload routes, auth hooks, direct-to-storage uploads, file records, and
-provider adapters without forcing one framework or storage vendor.
+provider adapters without forcing one framework or storage vendor. Large files
+can resume at durable provider-native multipart part boundaries.
 
 Project documents:
 
@@ -51,14 +52,20 @@ pnpm --filter filepack-docs dev
 ## Package boundaries
 
 ```text
-@filepack/core                 # lifecycle M1; Web handler M4
+@filepack/core                 # lifecycle, Web handler, multipart server foundation
 @filepack/client
 @filepack/storage-s3           # implemented in M3
 @filepack/storage-local        # implemented in M3
 @filepack/adapter-memory       # implemented in M2
 @filepack/adapter-drizzle      # implemented in M2
-@filepack/chatpack
 ```
 
-Filepack core remains independent. `@filepack/chatpack` will provide the
-versioned attachment-reference bridge for Chatpack messages.
+Multipart is enabled when the configured storage adapter supports it. Defaults
+are a 100 MiB threshold, 8 MiB preferred parts, and a 24-hour attempt. Set
+`multipart: false` on `createFilepack` to force single PUT. The caller must
+provide the original browser file again after reload; Filepack persists
+completed-part receipts, not browser bytes.
+
+Filepack core remains independent. Chatpack owns its optional `chatpack/file`
+integration. Filepack retains the versioned attachment-reference design in
+[`docs/CHATPACK.md`](./docs/CHATPACK.md).

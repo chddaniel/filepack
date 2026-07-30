@@ -175,8 +175,15 @@ export interface FilepackFile {
   readonly readyAt: IsoTimestamp;
 }
 
-/** Active upload attempt used to verify and complete one object transfer. */
-export interface ActiveUploadAttempt {
+/** Durable receipt for one completed multipart part. */
+export interface MultipartPartReceipt {
+  /** One-based part number. */
+  readonly partNumber: number;
+  /** Opaque storage receipt used for final multipart completion. */
+  readonly etag: string;
+}
+
+interface ActiveUploadAttemptBase {
   /** Stable upload attempt identifier. */
   readonly id: UploadAttemptId;
   /** Pending file record associated with this attempt. */
@@ -199,6 +206,31 @@ export interface ActiveUploadAttempt {
   readonly deleteAfter: IsoTimestamp;
 }
 
+/** Active upload attempt that uses one create-only object PUT. */
+export interface SingleActiveUploadAttempt extends ActiveUploadAttemptBase {
+  /** Single-request transfer discriminator. */
+  readonly transferKind: "single";
+}
+
+/** Active upload attempt that resumes at completed-part boundaries. */
+export interface MultipartActiveUploadAttempt extends ActiveUploadAttemptBase {
+  /** Multipart transfer discriminator. */
+  readonly transferKind: "multipart";
+  /** Effective byte size of every non-final part. */
+  readonly partSize: number;
+  /** Fixed number of parts required for completion. */
+  readonly partCount: number;
+  /** Opaque provider session identifier attached by trusted server code. */
+  readonly multipartSessionId?: string;
+  /** Durable completed-part receipts in ascending part order. */
+  readonly completedParts: readonly MultipartPartReceipt[];
+}
+
+/** Active single-request or multipart upload attempt. */
+export type ActiveUploadAttempt =
+  | SingleActiveUploadAttempt
+  | MultipartActiveUploadAttempt;
+
 /** Durable object-cleanup target created by a lifecycle transition. */
 export interface ObjectCleanupTarget {
   /** Server-generated key whose terminal marker is managed. */
@@ -211,6 +243,8 @@ export interface ObjectCleanupTarget {
     | "file_deleted";
   /** Earliest time when the terminal marker may be deleted. */
   readonly deleteAfter: IsoTimestamp;
+  /** Opaque incomplete multipart session to abort before object settlement. */
+  readonly multipartSessionId?: string;
 }
 
 /** Terminal state of an upload attempt. */

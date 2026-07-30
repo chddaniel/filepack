@@ -33,6 +33,7 @@ describe("memory isolation", () => {
         fileId: "file-isolation",
         ownerId: "owner-1",
         status: "active",
+        transferKind: "single",
         objectKey: "objects/isolation",
         expectedContentType: "text/plain",
         expectedSize: 1,

@@ -17,7 +17,17 @@ const storage = localAdapter({
 The directory must be absolute. Filepack creates it when absent. Completed
 objects and MIME metadata survive restart. Temporary capabilities live only in
 the adapter process, so restart invalidates pending upload and download
-targets. Run one application process and do not use this adapter in production.
+targets. Multipart session metadata and completed part bytes also survive
+restart. The caller can request fresh targets for remaining parts. Run one
+application process and do not use this adapter in production.
+
+Local multipart completion is crash-idempotent. If the correct final object was
+published before session cleanup, a retry verifies it against the durable
+pre-publication size and SHA-256 fingerprint and removes the stale session
+without requiring already-cleaned part files. A different object
+at the same key is preserved and causes `UPLOAD_CONFLICT`. Abort removes parts
+before session metadata, reports non-`ENOENT` filesystem failures, and revokes
+all process-local part capabilities only after durable removal succeeds.
 
 Object files are private implementation data. Do not rename, link, or edit them.
 Terminal lifecycle operations atomically replace an exact object with a
@@ -45,6 +55,25 @@ prefix:
 - `s3:PutObject`
 - `s3:GetObject` for both `HeadObject` verification and signed downloads
 - `s3:DeleteObject`
+- `s3:AbortMultipartUpload`
+
+AWS authorizes multipart creation, part upload, and completion through
+`s3:PutObject`; abort needs the separate action shown above.
+
+Conditional multipart completion has two distinct outcomes. A provider `409
+ConditionalRequestConflict` fails the attempt permanently. Core aborts the old
+session and settles its object key, and the caller must create a new upload
+plan. A provider `412 PreconditionFailed` preserves the existing object. The
+adapter aborts the losing multipart session before core inspects the existing
+object. If that abort fails, completion returns the storage failure so a retry
+can finish settlement. An unrelated HTTP `409` remains a temporary storage
+failure.
+
+After the server completes a multipart session, an absent object is terminal.
+Core fails the attempt, aborts the old session idempotently, and settles the
+object key. This also covers an object that disappears after a `412` response
+but before inspection. A cleanup failure returns `STORAGE_UNAVAILABLE`; a later
+completion retry settles cleanup without repeating provider completion.
 
 It also needs `s3:ListBucket` on the bucket resource. Filepack never lists
 objects, but Amazon S3 returns `404` for a missing `HeadObject` only when this
@@ -118,7 +147,9 @@ See [R2 presigned URLs](https://developers.cloudflare.com/r2/api/s3/presigned-ur
 
 ## Browser CORS
 
-Direct browser PUTs send signed `Content-Type` and `If-None-Match` headers. Add
+Direct browser PUTs send signed `Content-Type` and `If-None-Match` headers.
+Multipart part PUTs require browser access to the provider `ETag` response
+header. Add
 only trusted application origins. An AWS S3 or R2 bucket CORS rule can use:
 
 ```json
@@ -127,6 +158,7 @@ only trusted application origins. An AWS S3 or R2 bucket CORS rule can use:
     "AllowedOrigins": ["https://app.example.com"],
     "AllowedMethods": ["PUT"],
     "AllowedHeaders": ["Content-Type", "If-None-Match"],
+    "ExposeHeaders": ["ETag"],
     "MaxAgeSeconds": 3600
   }
 ]
@@ -156,3 +188,27 @@ pnpm --filter @filepack/storage-s3 test:integration
 
 The integration suite creates and removes only its `filepack-integration`
 bucket. Point it only at an isolated test service or account.
+
+Real AWS and R2 conditional-completion proofs are separately environment
+gated. They create and remove only random `filepack-provider-proof/` keys:
+
+```text
+FILEPACK_AWS_INTEGRATION=1
+FILEPACK_AWS_BUCKET=...
+FILEPACK_AWS_REGION=...
+FILEPACK_AWS_ACCESS_KEY_ID=...
+FILEPACK_AWS_SECRET_ACCESS_KEY=...
+
+FILEPACK_R2_INTEGRATION=1
+FILEPACK_R2_BUCKET=...
+FILEPACK_R2_ACCOUNT_ID=...
+FILEPACK_R2_ACCESS_KEY_ID=...
+FILEPACK_R2_SECRET_ACCESS_KEY=...
+```
+
+Run `pnpm --filter @filepack/storage-s3 test`. On 2026-07-30, the MinIO suite
+passed all eight integration cases and the credentialed R2 proof passed. The
+AWS proof could not exercise provider behavior because no accessible bucket
+was available. ADR 0033 moves AWS proof to the M7 release gate. Do not weaken
+the publication condition to make a provider test pass. The fast HTTP fixture
+proves the ADR 0032 control flow; it is not credentialed provider proof.

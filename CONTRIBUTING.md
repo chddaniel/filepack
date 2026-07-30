@@ -16,8 +16,7 @@ filepack/
     ├── storage-s3/          # AWS S3 and S3-compatible storage
     ├── storage-local/       # Development storage
     ├── adapter-memory/      # Development and test records
-    ├── adapter-drizzle/     # Production Postgres records
-    └── chatpack/            # Optional Chatpack bridge
+    └── adapter-drizzle/     # Production Postgres records
 ```
 
 Packages are added as their MVP slice is implemented.
@@ -88,7 +87,7 @@ for behavior the shared cases cannot simulate, especially transaction races.
 
 The Drizzle adapter runs its shared contract suite against PGlite. Set
 `FILEPACK_POSTGRES_URL` to a dedicated PostgreSQL database to also run its
-independent-connection concurrency tests. The test truncates only the three
+independent-connection concurrency tests. The test truncates only the four
 fixed `filepack_*` adapter tables.
 
 ## Design rules

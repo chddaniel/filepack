@@ -1,6 +1,6 @@
 # Filepack adapter contracts
 
-> Status: record and storage adapters are implemented through D-028. Exact
+> Status: record and storage adapters are implemented through D-032 M5A. Exact
 > TypeScript shapes live in `API_REFERENCE.md`.
 
 ## ObjectStorage
@@ -21,9 +21,12 @@ The internal result of `prepareUpload` distinguishes direct and handler-proxy
 delivery so Filepack can dispatch correctly. Browser responses always expose
 only URL, `PUT` method, required headers, and expiry.
 
-`ObjectStorage` does not list objects, expose arbitrary key-based reads, use
-Node stream types, implement multipart/resumability, or surface S3-specific
-commands. `openDownload` is valid only for a capability previously returned by
+`ObjectStorage` may expose the optional provider-neutral `multipart`
+capability. It creates and aborts sessions, prepares bounded part targets,
+redeems local part targets, and completes from ordered receipts. It does not
+list objects, expose arbitrary key-based reads, use Node stream types, or
+surface S3-specific commands. Provider session IDs remain internal.
+`openDownload` is valid only for a capability previously returned by
 that adapter's handler-mode `prepareDownload` result.
 
 Direct download targets contain no required request headers. S3-compatible
@@ -35,8 +38,9 @@ safe outward `{ url, expiresAt }` result loses no required request data.
 `@filepack/storage-local` exposes `localAdapter({ directory })`. The directory
 must be absolute. Object keys are hashed into fixed filenames; one atomic file
 contains trusted metadata and bytes. Upload and download capabilities are
-opaque, expiring, and process-local. The adapter is for one development process
-only.
+opaque, expiring, and process-local. Multipart session metadata and completed
+part bytes are durable, so a restarted process can issue fresh targets for
+remaining parts. The adapter is for one development process only.
 
 `@filepack/storage-s3` exposes `s3Adapter({ client, bucket })` and
 `r2Adapter({ accountId, bucket, credentials })`. The R2 factory configures its
@@ -45,6 +49,10 @@ same S3-compatible engine. Other R2 jurisdictions use `s3Adapter` with a
 host-configured endpoint. Direct PUT targets sign the content type and
 create-only condition. Direct GET targets sign attachment disposition.
 Handler transfer methods do not expose arbitrary S3 reads or writes.
+Both factories expose the same multipart capability and conditionally create
+the final object during trusted completion. They report a final provider `409`
+as terminal `UPLOAD_ATTEMPT_FAILED`. On `412`, they preserve the existing object
+and abort the losing session before returning for core inspection.
 
 Both packages convert provider or filesystem failures to stable Filepack
 errors. `inspectObject` returns `null` only for an absent object. See
@@ -58,7 +66,9 @@ rejection, expiry handling, and no credential leak in browser target data.
 Handler-download adapters must also prove
 capability/object binding, expiry, single-purpose redemption, and no arbitrary
 key access. S3-compatible tests must exercise AWS-compatible semantics; local
-tests must exercise handler-proxied bytes.
+tests must exercise handler-proxied bytes. Multipart adapters must also run the
+shared multipart suite, prove abort idempotency and late-target rejection, and
+prove create-only final publication against each supported real provider.
 
 ## FileRecordStore
 
@@ -71,6 +81,8 @@ patching. It provides semantic operations:
 | `createPending`                   | Persist one pending record and active attempt       | One atomic creation; record owner comes from trusted actor                                            |
 | `getAttemptForCompletion`         | Retrieve one owner-scoped attempt lifecycle result  | Active returns expected object facts; completed returns the same ready record; terminal cannot revive |
 | `getActiveAttemptForTransfer`     | Retrieve one active attempt for local handler PUT   | Server-only and capability-gated; never returns terminal attempts                                     |
+| `attachMultipartSession`          | Compare-and-set one trusted provider session        | One concurrent session wins; losing candidates are aborted                                            |
+| `recordMultipartParts`            | Persist bounded provider part receipts              | Same ETag is idempotent; different ETag conflicts; output stays sorted                                |
 | `completeAttempt`                 | Adopt verified object and ready record              | Atomically completes exactly once; repeat returns same ready record                                   |
 | `terminateAttempt`                | Fail, abort, or expire active attempt               | Terminal transition cannot be revived                                                                 |
 | `getReadyFile`                    | Retrieve one ready record                           | Never returns pending/terminal records as files                                                       |

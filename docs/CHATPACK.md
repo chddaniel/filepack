@@ -1,7 +1,11 @@
 # Chatpack integration
 
-`@filepack/chatpack` is optional. It depends on Filepack contracts and may use
-Chatpack types as a peer dependency; neither core imports the other.
+> Status: retained integration handoff. ADR 0030 moves implementation to
+> Chatpack as `chatpack/file`. Filepack does not publish
+> `@filepack/chatpack`.
+
+`chatpack/file` is optional. It may depend on public Filepack contracts;
+neither core imports the other.
 
 ## Metadata
 
@@ -14,9 +18,9 @@ Chatpack types as a peer dependency; neither core imports the other.
 }
 ```
 
-Helpers create this metadata only from ready Filepack records. IDs are stable;
-signed URLs, object keys, credentials, and pending records never enter a
-message.
+The integration creates this metadata only from ready Filepack records. IDs
+are stable; signed URLs, object keys, credentials, and pending records never
+enter a message.
 
 ## Authorization and lifecycle
 

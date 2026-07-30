@@ -4,6 +4,7 @@ import type {
   DeletedFileRecord,
   FileId,
   IsoTimestamp,
+  MultipartPartReceipt,
   ObjectCleanupTarget,
   ObjectKey,
   PendingFileRecord,
@@ -55,6 +56,20 @@ export interface FileRecordStore {
   getActiveAttemptForTransfer(input: {
     readonly attemptId: UploadAttemptId;
   }): Promise<ActiveUploadAttempt | null>;
+
+  /** Attaches one candidate multipart session with compare-and-set semantics. */
+  attachMultipartSession(input: {
+    readonly attemptId: UploadAttemptId;
+    readonly ownerId: string;
+    readonly sessionId: string;
+  }): Promise<AttemptForCompletion>;
+
+  /** Atomically records idempotent completed-part receipts. */
+  recordMultipartParts(input: {
+    readonly attemptId: UploadAttemptId;
+    readonly ownerId: string;
+    readonly parts: readonly MultipartPartReceipt[];
+  }): Promise<AttemptForCompletion>;
 
   /** Atomically completes an active attempt or resolves its winning state. */
   completeAttempt(input: {

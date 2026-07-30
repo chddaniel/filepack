@@ -1,6 +1,6 @@
 # ADR 0007 — Object storage uses a purpose-level Web-standard contract
 
-- Status: accepted; operation list amended by ADR 0018
+- Status: accepted; operation list amended by ADRs 0018 and 0031
 - Date: 2026-07-28
 - Decision register: D-007
 
@@ -33,6 +33,9 @@ outside this contract in `FileRecordStore`.
   is rarely used by production direct-upload flow.
 - Multipart, resumability, arbitrary object reads, and provider escape hatches
   remain future work.
+
+ADR 0031 adds purpose-level multipart operations. It does not permit provider
+commands or provider session identifiers to leak into browser contracts.
 
 ## Alternatives rejected
 

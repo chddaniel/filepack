@@ -1,8 +1,9 @@
 # Filepack — v0 MVP
 
-> Status: approved v0 target. The direct core lifecycle, record adapters,
-> object-storage adapters, and Web handler are implemented through D-029.
-> Browser client remains a later milestone.
+> Status: approved v0 target. The server lifecycle, record adapters,
+> object-storage adapters, and Web handler are implemented through D-032 M5A.
+> D-030 moves Chatpack integration out of Filepack. M5A implements the D-031
+> server-side multipart resumability foundation. The browser client remains.
 
 ## Goal
 
@@ -19,6 +20,8 @@ server handler, and one client call.
 - Direct browser uploads to production object storage using signed targets
 - Create-only signed PUT targets for AWS S3 and Cloudflare R2; temporary
   handler PUT targets for local development
+- Provider-native multipart transfer for large files, with durable resume at
+  completed-part boundaries
 - Upload progress, cancellation, retry, and clear errors
 - Object verification before completion
 - Stable file records, metadata retrieval, owner-scoped paginated listing,
@@ -32,15 +35,14 @@ server handler, and one client call.
 - Terminal zero-byte markers that settle late upload authority before deletion
 - Headless browser client
 - Framework-neutral server handler
-- Optional Chatpack metadata bridge
+- A documented handoff for Chatpack's external `chatpack/file` integration
 
-Routes may allow images, videos, PDFs, or any other file type. v0 uses simple
-single-request uploads. Multipart and resumable uploads come next.
+Routes may allow images, videos, PDFs, or any other file type. v0 keeps simple
+single-request uploads and adds multipart transfer for large files.
 
 ## Not in v0
 
 - Managed Filepack storage
-- Multipart or resumable uploads
 - Public files or public delivery
 - File replacement, ownership transfer, folders, search, or media-library UI
 - Durable user-managed temporary files; only upload attempts expire
@@ -110,9 +112,10 @@ const file = await filepackClient.upload(selectedFile, {
 });
 ```
 
-## Chatpack requirement
+## External Chatpack handoff
 
-`@filepack/chatpack` must:
+Filepack does not publish a Chatpack package. Chatpack implements
+`chatpack/file`. The retained integration design requires it to:
 
 - accept only ready files;
 - produce versioned attachment metadata;
@@ -129,11 +132,13 @@ v0 is complete when:
 3. Filepack verifies the object and returns a stable file record.
 4. A user can receive an authorized download URL.
 5. The same core works through a Web-standard handler.
-6. Chatpack can store and read Filepack attachment references.
+6. A stopped multipart upload can resume from its completed-part boundary.
 7. Core, storage, and record adapters pass contract tests.
 
 ## Next
 
 Future scope may evaluate asset-management capabilities: public delivery,
-replacement, ownership transfer, folders, search, scanning, transformations,
-and resumable uploads. None is committed until separately approved.
+replacement, ownership transfer, folders, search, scanning, and
+transformations. None is committed until separately approved. tus, arbitrary
+byte-offset resume, browser file persistence, and cross-device resume remain
+outside v0.

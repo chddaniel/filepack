@@ -1,6 +1,10 @@
 import type { IsoTimestamp, UploadAttemptId } from "./domain.js";
 import { FilepackError } from "./errors.js";
-import type { PreparedDownload, PreparedUpload } from "./object-storage.js";
+import type {
+  PreparedDownload,
+  PreparedMultipartPart,
+  PreparedUpload,
+} from "./object-storage.js";
 
 /** Default same-origin base path used by Filepack handler targets. */
 export const DEFAULT_BASE_PATH = "/api/filepack";
@@ -9,12 +13,39 @@ export const DEFAULT_BASE_PATH = "/api/filepack";
 export const UPLOAD_CAPABILITY_HEADER = "x-filepack-upload-capability";
 
 /** Browser-ready PUT target returned for an upload attempt. */
-export interface UploadTarget {
+export type UploadTarget =
+  | {
+      /** Single-request transfer discriminator. */
+      readonly kind: "single";
+      /** Direct or same-origin relative PUT URL. */
+      readonly url: string;
+      /** Required upload method. */
+      readonly method: "PUT";
+      /** Headers the browser must include during object transfer. */
+      readonly headers: Readonly<Record<string, string>>;
+      /** Timestamp after which the target must not be used. */
+      readonly expiresAt: IsoTimestamp;
+    }
+  | {
+      /** Multipart transfer discriminator. */
+      readonly kind: "multipart";
+      /** Effective byte size of every non-final part. */
+      readonly partSize: number;
+      /** Fixed number of parts required for completion. */
+      readonly partCount: number;
+      /** Timestamp after which the multipart attempt expires. */
+      readonly expiresAt: IsoTimestamp;
+    };
+
+/** Browser-ready PUT target for one multipart part. */
+export interface UploadPartTarget {
+  /** One-based part number. */
+  readonly partNumber: number;
   /** Direct or same-origin relative PUT URL. */
   readonly url: string;
   /** Required upload method. */
   readonly method: "PUT";
-  /** Headers the browser must include during object transfer. */
+  /** Headers required during part transfer. */
   readonly headers: Readonly<Record<string, string>>;
   /** Timestamp after which the target must not be used. */
   readonly expiresAt: IsoTimestamp;
@@ -42,6 +73,7 @@ export function serializeUploadTarget(
 ): UploadTarget {
   if (prepared.kind === "direct") {
     return {
+      kind: "single",
       url: prepared.url,
       method: "PUT",
       headers: prepared.headers,
@@ -54,7 +86,35 @@ export function serializeUploadTarget(
   }
 
   return {
+    kind: "single",
     url: `${basePath}/uploads/${encodeURIComponent(attemptId)}/content`,
+    method: "PUT",
+    headers: { [UPLOAD_CAPABILITY_HEADER]: prepared.capability },
+    expiresAt: prepared.expiresAt,
+  };
+}
+
+/** Projects one internal multipart target into its browser-safe shape. */
+export function serializeUploadPartTarget(
+  prepared: PreparedMultipartPart,
+  attemptId: UploadAttemptId,
+  basePath: string,
+): UploadPartTarget {
+  if (prepared.kind === "direct") {
+    return {
+      partNumber: prepared.partNumber,
+      url: prepared.url,
+      method: "PUT",
+      headers: prepared.headers,
+      expiresAt: prepared.expiresAt,
+    };
+  }
+  if (prepared.capability.length === 0) {
+    throw new FilepackError("STORAGE_UNAVAILABLE");
+  }
+  return {
+    partNumber: prepared.partNumber,
+    url: `${basePath}/uploads/${encodeURIComponent(attemptId)}/parts/${prepared.partNumber}/content`,
     method: "PUT",
     headers: { [UPLOAD_CAPABILITY_HEADER]: prepared.capability },
     expiresAt: prepared.expiresAt,

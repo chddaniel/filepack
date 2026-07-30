@@ -9,11 +9,14 @@ import { describe, expect, it } from "vitest";
 import {
   d028MigrationSql,
   d028MigrationStatements,
+  d031MigrationSql,
+  d031MigrationStatements,
   drizzleAdapter,
   filepackFiles,
   filepackObjectCleanup,
   filepackRecordsSchema,
   filepackUploadAttempts,
+  filepackUploadParts,
   migrationSql,
   migrationStatements,
 } from "../src/index.js";
@@ -85,11 +88,16 @@ describe("Drizzle schema and migration", () => {
       "filepack_upload_attempts",
     );
     expect(getTableName(filepackObjectCleanup)).toBe("filepack_object_cleanup");
+    expect(getTableName(filepackUploadParts)).toBe("filepack_upload_parts");
     expect(migrationSql).toBe(`${migrationStatements.join(";\n\n")};\n`);
     expect(d028MigrationSql).toBe(
       `${d028MigrationStatements.join(";\n\n")};\n`,
     );
-    expect(migrationStatements.slice(-10)).toEqual(d028MigrationStatements);
+    expect(d031MigrationSql).toBe(
+      `${d031MigrationStatements.join(";\n\n")};\n`,
+    );
+    expect(migrationStatements.slice(10, 20)).toEqual(d028MigrationStatements);
+    expect(migrationStatements.slice(20)).toEqual(d031MigrationStatements);
     expect(readDrizzleSchema()).toEqual(SCHEMA_ORACLE);
 
     const client = new PGlite();
@@ -108,6 +116,7 @@ describe("Drizzle schema and migration", () => {
         "filepack_files",
         "filepack_object_cleanup",
         "filepack_upload_attempts",
+        "filepack_upload_parts",
       ]);
 
       const columns = await client.query<{
@@ -124,6 +133,7 @@ describe("Drizzle schema and migration", () => {
       const declared = [
         filepackFiles,
         filepackUploadAttempts,
+        filepackUploadParts,
         filepackObjectCleanup,
       ]
         .flatMap((table) =>
@@ -273,6 +283,56 @@ describe("Drizzle schema and migration", () => {
       await client.close();
     }
   });
+
+  it("applies the additive D-031 migration to a D-028 schema", async () => {
+    const client = new PGlite();
+    try {
+      await client.exec(`
+        CREATE TABLE "filepack_upload_attempts" (
+          "id" text PRIMARY KEY NOT NULL,
+          "object_key" text NOT NULL
+        );
+        CREATE TABLE "filepack_object_cleanup" (
+          "object_key" text PRIMARY KEY NOT NULL
+        );
+        INSERT INTO "filepack_upload_attempts" ("id", "object_key")
+          VALUES ('attempt-existing', 'objects/existing');
+      `);
+      for (const statement of d031MigrationStatements) {
+        await client.exec(`${statement};`);
+      }
+      const attempt = await client.query<{
+        transfer_kind: string;
+        multipart_session_id: string | null;
+        part_size: number | null;
+        part_count: number | null;
+      }>(
+        `SELECT "transfer_kind", "multipart_session_id", "part_size", "part_count"
+         FROM "filepack_upload_attempts" WHERE "id" = 'attempt-existing'`,
+      );
+      expect(attempt.rows).toEqual([
+        {
+          transfer_kind: "single",
+          multipart_session_id: null,
+          part_size: null,
+          part_count: null,
+        },
+      ]);
+      const tables = await client.query<{ table_name: string }>(
+        `SELECT table_name FROM information_schema.tables
+         WHERE table_schema = 'public' AND table_name = 'filepack_upload_parts'`,
+      );
+      expect(tables.rows).toEqual([{ table_name: "filepack_upload_parts" }]);
+      const cleanup = await client.query<{ column_name: string }>(
+        `SELECT column_name FROM information_schema.columns
+         WHERE table_name = 'filepack_object_cleanup'
+           AND column_name = 'multipart_session_id'`,
+      );
+      expect(cleanup.rows).toEqual([{ column_name: "multipart_session_id" }]);
+    } finally {
+      await client.close();
+    }
+  });
 });
 
 interface CatalogConstraint {
@@ -293,7 +353,12 @@ interface CatalogIndex {
 
 function readDrizzleSchema() {
   const dialect = new PgDialect();
-  return [filepackFiles, filepackObjectCleanup, filepackUploadAttempts]
+  return [
+    filepackFiles,
+    filepackObjectCleanup,
+    filepackUploadAttempts,
+    filepackUploadParts,
+  ]
     .map((table) => {
       const config = getTableConfig(table);
       return {
@@ -457,6 +522,10 @@ const SCHEMA_ORACLE = [
         name: "filepack_upload_attempts_status_check",
         sql: "\"filepack_upload_attempts\".\"status\" IN ('active', 'completed', 'failed', 'aborted', 'expired')",
       },
+      {
+        name: "filepack_upload_attempts_transfer_check",
+        sql: '( ("filepack_upload_attempts"."transfer_kind" = \'single\' AND "filepack_upload_attempts"."multipart_session_id" IS NULL AND "filepack_upload_attempts"."part_size" IS NULL AND "filepack_upload_attempts"."part_count" IS NULL) OR ("filepack_upload_attempts"."transfer_kind" = \'multipart\' AND "filepack_upload_attempts"."part_size" BETWEEN 5242880 AND 5368709120 AND "filepack_upload_attempts"."part_count" BETWEEN 1 AND 10000) )',
+      },
     ],
     indexes: [
       {
@@ -475,6 +544,31 @@ const SCHEMA_ORACLE = [
         columns: ["object_key"],
       },
     ],
+  },
+  {
+    table: "filepack_upload_parts",
+    primaryColumns: [],
+    uniqueColumns: [],
+    foreignKeys: [
+      {
+        name: "filepack_upload_parts_attempt_fk",
+        columns: ["attempt_id"],
+        referencedTable: "filepack_upload_attempts",
+        referencedColumns: ["id"],
+        onDelete: "cascade",
+      },
+    ],
+    checks: [
+      {
+        name: "filepack_upload_parts_etag_check",
+        sql: 'char_length("filepack_upload_parts"."etag") BETWEEN 1 AND 1024',
+      },
+      {
+        name: "filepack_upload_parts_number_check",
+        sql: '"filepack_upload_parts"."part_number" BETWEEN 1 AND 10000',
+      },
+    ],
+    indexes: [],
   },
 ] as const;
 
@@ -588,6 +682,49 @@ const CATALOG_CONSTRAINT_ORACLE: readonly CatalogConstraint[] = [
     referenced_table: null,
     delete_action: " ",
   },
+  {
+    table_name: "filepack_upload_attempts",
+    constraint_name: "filepack_upload_attempts_transfer_check",
+    constraint_type: "c",
+    definition:
+      "CHECK ((((transfer_kind = 'single'::text) AND (multipart_session_id IS NULL) AND (part_size IS NULL) AND (part_count IS NULL)) OR ((transfer_kind = 'multipart'::text) AND ((part_size >= 5242880) AND (part_size <= '5368709120'::bigint)) AND ((part_count >= 1) AND (part_count <= 10000)))))",
+    referenced_table: null,
+    delete_action: " ",
+  },
+  {
+    table_name: "filepack_upload_parts",
+    constraint_name: "filepack_upload_parts_attempt_fk",
+    constraint_type: "f",
+    definition:
+      "FOREIGN KEY (attempt_id) REFERENCES filepack_upload_attempts(id) ON DELETE CASCADE",
+    referenced_table: "filepack_upload_attempts",
+    delete_action: "c",
+  },
+  {
+    table_name: "filepack_upload_parts",
+    constraint_name: "filepack_upload_parts_etag_check",
+    constraint_type: "c",
+    definition:
+      "CHECK (((char_length(etag) >= 1) AND (char_length(etag) <= 1024)))",
+    referenced_table: null,
+    delete_action: " ",
+  },
+  {
+    table_name: "filepack_upload_parts",
+    constraint_name: "filepack_upload_parts_number_check",
+    constraint_type: "c",
+    definition: "CHECK (((part_number >= 1) AND (part_number <= 10000)))",
+    referenced_table: null,
+    delete_action: " ",
+  },
+  {
+    table_name: "filepack_upload_parts",
+    constraint_name: "filepack_upload_parts_pk",
+    constraint_type: "p",
+    definition: "PRIMARY KEY (attempt_id, part_number)",
+    referenced_table: null,
+    delete_action: " ",
+  },
 ];
 
 const CATALOG_INDEX_ORACLE: readonly CatalogIndex[] = [
@@ -662,5 +799,11 @@ const CATALOG_INDEX_ORACLE: readonly CatalogIndex[] = [
     index_name: "filepack_upload_attempts_pkey",
     is_unique: true,
     columns: ["id"],
+  },
+  {
+    table_name: "filepack_upload_parts",
+    index_name: "filepack_upload_parts_pk",
+    is_unique: true,
+    columns: ["attempt_id", "part_number"],
   },
 ];

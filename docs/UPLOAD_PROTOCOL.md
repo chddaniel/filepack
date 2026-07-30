@@ -1,18 +1,28 @@
 # Filepack v0 upload protocol
 
-> Status: implemented through D-029.
+> Status: server protocol implemented through D-032 M5A.
 
 ## Boundary
 
 Production bytes go directly to AWS S3 or Cloudflare R2. Local development
 bytes go through a temporary Filepack handler PUT endpoint. Both return the
-same browser-visible target shape:
+same browser-visible single-target shape. Large files receive a multipart plan:
 
 ```ts
 {
+  kind: "single";
   url: string;
   method: "PUT";
   headers: Record<string, string>;
+  expiresAt: string;
+}
+```
+
+```ts
+{
+  kind: "multipart";
+  partSize: number;
+  partCount: number;
   expiresAt: string;
 }
 ```
@@ -25,17 +35,21 @@ lifetime.
 
 Paths below are relative to Filepack's handler base path.
 
-| Operation        | Method and path                     | Authority         | Input                            | Result                       |
-| ---------------- | ----------------------------------- | ----------------- | -------------------------------- | ---------------------------- |
-| Create plans     | `POST /uploads`                     | host auth         | `{ route, routeInput?, files }`  | `201 { plans }`              |
-| Transfer bytes   | `PUT /uploads/:attemptId/content`   | capability header | exact content type and byte body | `204`                        |
-| Complete         | `POST /uploads/:attemptId/complete` | host auth         | no operation input               | `200 { file }`               |
-| Abort            | `POST /uploads/:attemptId/abort`    | host auth         | no operation input               | `200 { status: "aborted" }`  |
-| List files       | `GET /files?cursor&limit`           | host auth         | strict optional query            | `200 { files, nextCursor? }` |
-| Get file         | `GET /files/:fileId`                | host auth         | none                             | `200 { file }`               |
-| Prepare download | `POST /files/:fileId/download`      | host auth         | no operation input               | `200 { url, expiresAt }`     |
-| Delete file      | `DELETE /files/:fileId`             | host auth         | none                             | `200 { status: "deleted" }`  |
-| Download bytes   | `GET /downloads/v1.:capability`     | URL capability    | none                             | attachment byte stream       |
+| Operation        | Method and path                                     | Authority         | Input                            | Result                       |
+| ---------------- | --------------------------------------------------- | ----------------- | -------------------------------- | ---------------------------- |
+| Create plans     | `POST /uploads`                                     | host auth         | `{ route, routeInput?, files }`  | `201 { plans }`              |
+| Get upload state | `GET /uploads/:attemptId`                           | host auth         | none                             | `200` safe upload status     |
+| Prepare parts    | `POST /uploads/:attemptId/parts/prepare`            | host auth         | `{ partNumbers }`                | `200 { targets }`            |
+| Record parts     | `POST /uploads/:attemptId/parts/record`             | host auth         | `{ parts }`                      | `200` safe upload status     |
+| Transfer bytes   | `PUT /uploads/:attemptId/content`                   | capability header | exact content type and byte body | `204`                        |
+| Transfer part    | `PUT /uploads/:attemptId/parts/:partNumber/content` | capability header | exact content type and byte body | `204`, `ETag` header         |
+| Complete         | `POST /uploads/:attemptId/complete`                 | host auth         | no operation input               | `200 { file }`               |
+| Abort            | `POST /uploads/:attemptId/abort`                    | host auth         | no operation input               | `200 { status: "aborted" }`  |
+| List files       | `GET /files?cursor&limit`                           | host auth         | strict optional query            | `200 { files, nextCursor? }` |
+| Get file         | `GET /files/:fileId`                                | host auth         | none                             | `200 { file }`               |
+| Prepare download | `POST /files/:fileId/download`                      | host auth         | no operation input               | `200 { url, expiresAt }`     |
+| Delete file      | `DELETE /files/:fileId`                             | host auth         | none                             | `200 { status: "deleted" }`  |
+| Download bytes   | `GET /downloads/v1.:capability`                     | URL capability    | none                             | attachment byte stream       |
 
 All paths are relative to the normalized handler base path. Matching is exact.
 A recognized path with the wrong method returns `405` and `Allow`. Other paths
@@ -44,9 +58,10 @@ return `404`.
 POST control requests require `application/json`. The create-plans body is
 decoded as strict UTF-8 while streaming and is limited to 2 MiB. Unknown
 top-level fields are invalid. List queries reject unknown or duplicate fields.
-Malformed and empty cursors are invalid requests. Complete, abort, and prepare
-download accept no operation body; any non-null body is invalid. All JSON
-responses use `Cache-Control: no-store`.
+Malformed and empty cursors are invalid requests. Part batches contain 1 to 16
+unique, valid parts. Receipt ETags are bounded printable provider values.
+Complete, abort, and prepare download accept no operation body; any non-null
+body is invalid. All JSON responses use `Cache-Control: no-store`.
 
 Handler errors use this safe envelope:
 
@@ -103,6 +118,39 @@ retries sealing, retains the marker through settlement, then deletes it. This
 is development-only; Filepack does not claim local disk follows the production
 direct-upload topology.
 
+## Multipart resume
+
+Multipart is selected only when the adapter exposes the optional capability
+and the accepted size reaches the configured threshold. Defaults are 100 MiB,
+8 MiB preferred parts, and a 24-hour attempt. Each non-final part is 5 MiB to
+5 GiB. The final part may be smaller than 5 MiB. A transfer has at most 10,000
+parts and 5 TiB total. Set `multipart: false` to keep single PUT.
+
+The status response lists completed part numbers, not provider session IDs or
+object keys. Prepare creates targets only for requested missing parts. Direct
+targets bind the provider session and part number. Local targets use:
+
+```text
+PUT {basePath}/uploads/{attemptId}/parts/{partNumber}/content
+x-filepack-upload-capability: <opaque capability>
+```
+
+The browser reads each successful part `ETag`, records receipts in batches,
+and can later resume from the completed-part boundary after the caller supplies
+the original `File` or `Blob`. Final provider completion runs on the server.
+It uses ordered durable receipts, conditionally publishes the final key, then
+performs the normal size, MIME, and atomic readiness checks.
+
+After server-driven multipart completion returns, a definitively absent object
+fails the attempt. Core aborts the old session and settles the key. It does not
+return `OBJECT_NOT_READY`, because no valid client publication remains in
+flight. Cleanup failure stays retryable, but the attempt stays failed and later
+completion calls retry cleanup only.
+
+Abort, expiry, and cleanup abort an attached incomplete provider session before
+D-028 marker settlement. A provider lifecycle rule remains a backup for a
+session lost during an unrecoverable process failure.
+
 ## Local download target
 
 Handler-mode private downloads use:
@@ -141,8 +189,8 @@ and verification capabilities remain storage-contract decisions.
 
 The client uses XHR for PUT progress and cancellation, then `fetch` for
 control operations. The host configures S3/R2 CORS to allow PUT from intended
-origins and the signed request headers. No storage credential is sent to the
-browser.
+origins and the signed request headers and to expose `ETag`. No storage
+credential is sent to the browser.
 
 See [`OBJECT_STORAGE.md`](./OBJECT_STORAGE.md) for AWS S3 and Cloudflare R2
 permissions and CORS examples.

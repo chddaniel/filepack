@@ -1,6 +1,6 @@
 # ADR 0011 — Stable errors, semantic idempotency, and recovery contracts
 
-- Status: accepted
+- Status: accepted; amended by ADR 0031
 - Date: 2026-07-28
 - Decision register: D-011
 

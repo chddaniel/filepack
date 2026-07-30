@@ -20,6 +20,8 @@ export type FilepackErrorCode =
   | "UPLOAD_ATTEMPT_FAILED"
   | "UPLOAD_ATTEMPT_EXPIRED"
   | "UPLOAD_CONFLICT"
+  | "UPLOAD_PART_INVALID"
+  | "UPLOAD_PART_CONFLICT"
   | "OBJECT_NOT_READY"
   | "OBJECT_MISMATCH"
   | "DOWNLOAD_UNAVAILABLE"
@@ -57,6 +59,8 @@ const messages: Readonly<Record<FilepackErrorCode, string>> = {
   UPLOAD_ATTEMPT_FAILED: "The upload attempt failed.",
   UPLOAD_ATTEMPT_EXPIRED: "The upload attempt expired.",
   UPLOAD_CONFLICT: "The upload attempt is in a conflicting state.",
+  UPLOAD_PART_INVALID: "A multipart upload part is invalid.",
+  UPLOAD_PART_CONFLICT: "A multipart upload part conflicts with its receipt.",
   OBJECT_NOT_READY: "The uploaded object is not ready yet.",
   OBJECT_MISMATCH: "The uploaded object does not match the upload plan.",
   DOWNLOAD_UNAVAILABLE: "The download is unavailable.",

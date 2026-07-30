@@ -20,6 +20,14 @@ object key, and expiry. It disables optional SDK payload checksums only for
 presigning because v0 browser uploads do not send a planned checksum.
 Trusted terminal sealing uses server credentials to replace the exact key with
 a zero-byte marker; browsers cannot invoke it.
+Both factories expose provider-native multipart creation, signed part targets,
+server-side conditional completion, and idempotent abort. Bucket CORS must
+expose the `ETag` response header for part PUTs.
+
+A final `409 ConditionalRequestConflict` fails the upload attempt and requires
+a new plan. On `412 PreconditionFailed`, the adapter preserves the existing
+object and aborts the losing multipart session before core inspection. Abort
+failures propagate so a completion retry can finish settlement.
 
 Cloudflare R2's default jurisdiction has a convenience factory using the same
 implementation:

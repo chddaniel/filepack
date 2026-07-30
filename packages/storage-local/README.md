@@ -14,6 +14,14 @@ The directory is required and must be absolute. Object bytes and their MIME
 metadata persist in private adapter files. Temporary upload and download
 capabilities are opaque, expiring, and process-local. Restarting the process
 invalidates existing capabilities without removing completed objects.
+Incomplete multipart session metadata and completed part bytes persist across
+restart. A restarted process can prepare fresh capabilities for remaining
+parts.
+Completion durably records assembled size and SHA-256 before publication.
+Retries verify an already-published object from those facts before removing
+stale session data, even when prior cleanup removed part files. Abort removes
+durable parts before session metadata and revokes all part capabilities after
+successful cleanup.
 
 Trusted terminal sealing atomically replaces the exact hashed object path with
 a zero-byte marker. It never follows a symlink at the destination path.

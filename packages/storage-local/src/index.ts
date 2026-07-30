@@ -14,6 +14,7 @@ import {
   lstat,
   mkdir,
   open,
+  readFile,
   readdir,
   realpath,
   rename,
@@ -28,6 +29,8 @@ import {
   isFilepackError,
   type DownloadBody,
   type IsoTimestamp,
+  type MultipartObjectStorage,
+  type MultipartPartInput,
   type ObjectKey,
   type ObjectStorage,
   type PreparedDownload,
@@ -59,6 +62,27 @@ interface DownloadCapability {
   readonly expiresAt: number;
 }
 
+interface MultipartUploadCapability {
+  readonly objectKey: ObjectKey;
+  readonly sessionId: string;
+  readonly partNumber: number;
+  readonly expectedSize: number;
+  readonly expiresAt: number;
+}
+
+interface LocalMultipartSession {
+  readonly version: 1;
+  readonly sessionId: string;
+  readonly objectKey: ObjectKey;
+  readonly contentType: string;
+  readonly completion?: LocalMultipartCompletion;
+}
+
+interface LocalMultipartCompletion {
+  readonly size: number;
+  readonly etag: string;
+}
+
 interface ObjectHeader {
   readonly version: 1;
   readonly objectKey: ObjectKey;
@@ -86,9 +110,14 @@ interface PublicationReservation {
 }
 
 class LocalStorage implements ObjectStorage {
+  readonly multipart: MultipartObjectStorage = this;
   private directory: Promise<string> | undefined;
   private readonly uploads = new Map<string, UploadCapability>();
   private readonly downloads = new Map<string, DownloadCapability>();
+  private readonly multipartUploads = new Map<
+    string,
+    MultipartUploadCapability
+  >();
 
   constructor(private readonly directoryPath: string) {}
 
@@ -101,7 +130,11 @@ class LocalStorage implements ObjectStorage {
     const expiresAt = parseExpiry(input.expiresAt);
     await this.getDirectory();
     this.pruneExpiredCapabilities();
-    const capability = createCapability(this.uploads, this.downloads);
+    const capability = createCapability(
+      this.uploads,
+      this.downloads,
+      this.multipartUploads,
+    );
     this.uploads.set(capability, {
       objectKey: input.objectKey,
       contentType: input.contentType,
@@ -206,7 +239,11 @@ class LocalStorage implements ObjectStorage {
     const expiresAt = parseExpiry(input.expiresAt);
     await this.getDirectory();
     this.pruneExpiredCapabilities();
-    const capability = createCapability(this.uploads, this.downloads);
+    const capability = createCapability(
+      this.uploads,
+      this.downloads,
+      this.multipartUploads,
+    );
     this.downloads.set(capability, {
       objectKey: input.objectKey,
       expiresAt,
@@ -288,6 +325,339 @@ class LocalStorage implements ObjectStorage {
     }
   }
 
+  async createMultipartUpload(input: {
+    readonly objectKey: ObjectKey;
+    readonly contentType: string;
+  }): Promise<{ readonly sessionId: string }> {
+    validateObjectInput(input.objectKey, input.contentType);
+    const directory = await this.getDirectory();
+    const sessionId = randomBytes(32).toString("base64url");
+    const path = multipartSessionPath(directory, sessionId);
+    let handle: FileHandle | undefined;
+    try {
+      handle = await openExclusive(path);
+      await writeAll(
+        handle,
+        new TextEncoder().encode(
+          JSON.stringify({
+            version: 1,
+            sessionId,
+            objectKey: input.objectKey,
+            contentType: input.contentType,
+          } satisfies LocalMultipartSession),
+        ),
+      );
+      await handle.sync();
+      return { sessionId };
+    } catch (cause) {
+      throw storageError(cause);
+    } finally {
+      await closeQuietly(handle);
+    }
+  }
+
+  async prepareMultipartParts(input: {
+    readonly objectKey: ObjectKey;
+    readonly sessionId: string;
+    readonly parts: readonly MultipartPartInput[];
+    readonly expiresAt: IsoTimestamp;
+  }): Promise<
+    readonly {
+      readonly partNumber: number;
+      readonly kind: "handler";
+      readonly capability: string;
+      readonly expiresAt: IsoTimestamp;
+    }[]
+  > {
+    validateObjectKey(input.objectKey);
+    const expiresAt = parseExpiry(input.expiresAt);
+    const directory = await this.getDirectory();
+    const session = await readMultipartSession(directory, input.sessionId);
+    if (session === null || session.objectKey !== input.objectKey) {
+      throw new FilepackError("UPLOAD_CONFLICT");
+    }
+    this.pruneExpiredCapabilities();
+    return input.parts.map((part) => {
+      validateMultipartPartInput(part);
+      const capability = createCapability(
+        this.uploads,
+        this.downloads,
+        this.multipartUploads,
+      );
+      this.multipartUploads.set(capability, {
+        objectKey: input.objectKey,
+        sessionId: input.sessionId,
+        partNumber: part.partNumber,
+        expectedSize: part.expectedSize,
+        expiresAt,
+      });
+      return {
+        partNumber: part.partNumber,
+        kind: "handler" as const,
+        capability,
+        expiresAt: input.expiresAt,
+      };
+    });
+  }
+
+  async writeMultipartPart(input: {
+    readonly capability: string;
+    readonly objectKey: ObjectKey;
+    readonly sessionId: string;
+    readonly partNumber: number;
+    readonly contentType: string;
+    readonly body: ReadableStream<Uint8Array>;
+  }): Promise<{ readonly etag: string }> {
+    this.pruneExpiredCapabilities();
+    const prepared = this.multipartUploads.get(input.capability);
+    if (
+      prepared === undefined ||
+      prepared.objectKey !== input.objectKey ||
+      prepared.sessionId !== input.sessionId ||
+      prepared.partNumber !== input.partNumber
+    ) {
+      throw new FilepackError("UPLOAD_CONFLICT");
+    }
+    const directory = await this.getDirectory();
+    const sessionPath = multipartSessionPath(directory, input.sessionId);
+    const finalPartPath = multipartPartPath(
+      directory,
+      input.sessionId,
+      input.partNumber,
+    );
+    const stagedPath = join(
+      directory,
+      `.filepack-${randomBytes(18).toString("hex")}.stage`,
+    );
+    let handle: FileHandle | undefined;
+    activeTransferPaths.add(stagedPath);
+    try {
+      handle = await openExclusive(stagedPath);
+      const etag = await writeMultipartStream(
+        handle,
+        input.body,
+        prepared.expectedSize,
+      );
+      await handle.sync();
+      await handle.close();
+      handle = undefined;
+      await withObjectCoordinator(sessionPath, async () => {
+        const session = await readMultipartSession(directory, input.sessionId);
+        if (
+          session === null ||
+          session.objectKey !== input.objectKey ||
+          session.contentType !== input.contentType ||
+          prepared.expiresAt <= Date.now()
+        ) {
+          throw new FilepackError("UPLOAD_CONFLICT");
+        }
+        await rename(stagedPath, finalPartPath);
+        this.multipartUploads.delete(input.capability);
+      });
+      return { etag };
+    } catch (cause) {
+      throw storageError(cause);
+    } finally {
+      await closeQuietly(handle);
+      await unlinkQuietly(stagedPath);
+      activeTransferPaths.delete(stagedPath);
+    }
+  }
+
+  async completeMultipartUpload(input: {
+    readonly objectKey: ObjectKey;
+    readonly sessionId: string;
+    readonly parts: readonly {
+      readonly partNumber: number;
+      readonly etag: string;
+    }[];
+  }): Promise<void> {
+    validateObjectKey(input.objectKey);
+    const directory = await this.getDirectory();
+    const sessionPath = multipartSessionPath(directory, input.sessionId);
+    const finalPath = objectPath(directory, input.objectKey);
+    const suffix = randomBytes(18).toString("hex");
+    const bodyPath = join(directory, `.filepack-${suffix}.body`);
+    const stagedPath = join(directory, `.filepack-${suffix}.stage`);
+    const manifestPath = join(
+      directory,
+      `.filepack-${randomBytes(18).toString("hex")}.stage`,
+    );
+    activeTransferPaths.add(bodyPath);
+    activeTransferPaths.add(stagedPath);
+    activeTransferPaths.add(manifestPath);
+    let bodyHandle: FileHandle | undefined;
+    let stagedHandle: FileHandle | undefined;
+    let publication: PublicationReservation | undefined;
+    try {
+      publication = await reservePublication(finalPath);
+      await withObjectCoordinator(sessionPath, async () => {
+        let session = await readMultipartSession(directory, input.sessionId);
+        if (session === null) {
+          const existing = await this.openObject(input.objectKey);
+          if (existing !== null) {
+            await existing.handle.close();
+            return;
+          }
+          throw new FilepackError("UPLOAD_CONFLICT");
+        }
+        if (session.objectKey !== input.objectKey || input.parts.length === 0) {
+          throw new FilepackError("UPLOAD_CONFLICT");
+        }
+        if (session.completion !== undefined) {
+          const finalState = await this.completedMultipartObjectState(
+            input.objectKey,
+            session.contentType,
+            session.completion,
+          );
+          if (finalState === "match") {
+            await removeMultipartSession(directory, input.sessionId);
+            this.revokeMultipartCapabilities(input.sessionId);
+            return;
+          }
+          if (finalState === "conflict") {
+            throw new FilepackError("UPLOAD_CONFLICT");
+          }
+        }
+        bodyHandle = await openExclusive(bodyPath);
+        let size = 0;
+        for (const [index, part] of input.parts.entries()) {
+          if (part.partNumber !== index + 1) {
+            throw new FilepackError("UPLOAD_PART_INVALID");
+          }
+          const partPath = multipartPartPath(
+            directory,
+            input.sessionId,
+            part.partNumber,
+          );
+          const facts = await hashFile(partPath);
+          if (facts.etag !== part.etag) {
+            throw new FilepackError("UPLOAD_PART_CONFLICT");
+          }
+          await appendFile(bodyHandle, partPath);
+          size += facts.size;
+        }
+        await bodyHandle.sync();
+        await bodyHandle.close();
+        bodyHandle = undefined;
+        const assembled = await hashFile(bodyPath);
+        if (
+          session.completion !== undefined &&
+          (session.completion.size !== assembled.size ||
+            session.completion.etag !== assembled.etag)
+        ) {
+          throw new FilepackError("UPLOAD_PART_CONFLICT");
+        }
+        if (session.completion === undefined) {
+          session = await persistMultipartCompletion(
+            sessionPath,
+            manifestPath,
+            session,
+            assembled,
+          );
+        }
+        stagedHandle = await openExclusive(stagedPath);
+        await writeHeader(stagedHandle, {
+          version: 1,
+          objectKey: input.objectKey,
+          contentType: session.contentType,
+          size,
+        });
+        await appendFile(stagedHandle, bodyPath);
+        await stagedHandle.sync();
+        await stagedHandle.close();
+        stagedHandle = undefined;
+        await publishObject(publication as PublicationReservation, async () => {
+          try {
+            await link(stagedPath, finalPath);
+          } catch (cause) {
+            if (
+              !isNodeError(cause, "EEXIST") ||
+              (await this.completedMultipartObjectState(
+                input.objectKey,
+                session.contentType,
+                session.completion ?? assembled,
+              )) !== "match"
+            ) {
+              throw cause;
+            }
+          }
+        });
+        await removeMultipartSession(directory, input.sessionId);
+        this.revokeMultipartCapabilities(input.sessionId);
+      });
+    } catch (cause) {
+      if (isNodeError(cause, "EEXIST")) {
+        throw new FilepackError("UPLOAD_CONFLICT", { cause });
+      }
+      throw storageError(cause);
+    } finally {
+      await closeQuietly(bodyHandle);
+      await closeQuietly(stagedHandle);
+      await Promise.all([unlinkQuietly(bodyPath), unlinkQuietly(stagedPath)]);
+      await unlinkQuietly(manifestPath);
+      activeTransferPaths.delete(bodyPath);
+      activeTransferPaths.delete(stagedPath);
+      activeTransferPaths.delete(manifestPath);
+      if (publication !== undefined) {
+        await releasePublication(publication);
+      }
+    }
+  }
+
+  async abortMultipartUpload(input: {
+    readonly objectKey: ObjectKey;
+    readonly sessionId: string;
+  }): Promise<void> {
+    validateObjectKey(input.objectKey);
+    const directory = await this.getDirectory();
+    const sessionPath = multipartSessionPath(directory, input.sessionId);
+    try {
+      await withObjectCoordinator(sessionPath, async () => {
+        const session = await readMultipartSession(directory, input.sessionId);
+        if (session === null) {
+          this.revokeMultipartCapabilities(input.sessionId);
+          return;
+        }
+        if (session.objectKey !== input.objectKey) {
+          throw new FilepackError("UPLOAD_CONFLICT");
+        }
+        await removeMultipartSession(directory, input.sessionId);
+        this.revokeMultipartCapabilities(input.sessionId);
+      });
+    } catch (cause) {
+      throw storageError(cause);
+    }
+  }
+
+  private async completedMultipartObjectState(
+    objectKey: ObjectKey,
+    contentType: string,
+    expected: { readonly etag: string; readonly size: number },
+  ): Promise<"absent" | "match" | "conflict"> {
+    const existing = await this.openObject(objectKey);
+    if (existing === null) {
+      return "absent";
+    }
+    try {
+      if (
+        existing.header.contentType !== contentType ||
+        existing.header.size !== expected.size
+      ) {
+        return "conflict";
+      }
+      return (await hashFileRegion(
+        existing.handle,
+        existing.bodyOffset,
+        existing.header.size,
+      )) === expected.etag
+        ? "match"
+        : "conflict";
+    } finally {
+      await existing.handle.close();
+    }
+  }
+
   private async openObject(objectKey: ObjectKey): Promise<OpenedObject | null> {
     const directory = await this.getDirectory();
     const path = objectPath(directory, objectKey);
@@ -355,6 +725,19 @@ class LocalStorage implements ObjectStorage {
         this.downloads.delete(capability);
       }
     }
+    for (const [capability, prepared] of this.multipartUploads) {
+      if (prepared.expiresAt <= now) {
+        this.multipartUploads.delete(capability);
+      }
+    }
+  }
+
+  private revokeMultipartCapabilities(sessionId: string): void {
+    for (const [capability, prepared] of this.multipartUploads) {
+      if (prepared.sessionId === sessionId) {
+        this.multipartUploads.delete(capability);
+      }
+    }
   }
 }
 
@@ -402,6 +785,184 @@ function objectPath(directory: string, objectKey: ObjectKey): string {
   return join(directory, `object-${digest}.fpl`);
 }
 
+function multipartSessionDigest(sessionId: string): string {
+  return createHash("sha256").update(sessionId).digest("hex");
+}
+
+function multipartSessionPath(directory: string, sessionId: string): string {
+  return join(directory, `multipart-${multipartSessionDigest(sessionId)}.json`);
+}
+
+function multipartPartPath(
+  directory: string,
+  sessionId: string,
+  partNumber: number,
+): string {
+  return join(
+    directory,
+    `multipart-${multipartSessionDigest(sessionId)}-part-${partNumber}.bin`,
+  );
+}
+
+async function readMultipartSession(
+  directory: string,
+  sessionId: string,
+): Promise<LocalMultipartSession | null> {
+  if (sessionId.length === 0) {
+    throw new FilepackError("UPLOAD_CONFLICT");
+  }
+  let encoded: Uint8Array;
+  try {
+    encoded = await readFile(multipartSessionPath(directory, sessionId));
+  } catch (cause) {
+    if (isNodeError(cause, "ENOENT")) {
+      return null;
+    }
+    throw storageError(cause);
+  }
+  try {
+    const parsed: unknown = JSON.parse(new TextDecoder().decode(encoded));
+    if (!isLocalMultipartSession(parsed) || parsed.sessionId !== sessionId) {
+      throw new Error("Local multipart session is invalid.");
+    }
+    return parsed;
+  } catch (cause) {
+    throw storageError(cause);
+  }
+}
+
+function isLocalMultipartSession(
+  value: unknown,
+): value is LocalMultipartSession {
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
+  const candidate = value as Partial<LocalMultipartSession>;
+  return (
+    candidate.version === 1 &&
+    typeof candidate.sessionId === "string" &&
+    typeof candidate.objectKey === "string" &&
+    typeof candidate.contentType === "string" &&
+    (candidate.completion === undefined ||
+      (typeof candidate.completion === "object" &&
+        candidate.completion !== null &&
+        Number.isSafeInteger(candidate.completion.size) &&
+        candidate.completion.size >= 0 &&
+        typeof candidate.completion.etag === "string" &&
+        /^"[a-f0-9]{64}"$/u.test(candidate.completion.etag)))
+  );
+}
+
+async function persistMultipartCompletion(
+  sessionPath: string,
+  stagedPath: string,
+  session: LocalMultipartSession,
+  completion: LocalMultipartCompletion,
+): Promise<LocalMultipartSession> {
+  const completed = { ...session, completion };
+  let handle: FileHandle | undefined;
+  try {
+    handle = await openExclusive(stagedPath);
+    await writeAll(handle, new TextEncoder().encode(JSON.stringify(completed)));
+    await handle.sync();
+    await handle.close();
+    handle = undefined;
+    await rename(stagedPath, sessionPath);
+    return completed;
+  } finally {
+    await closeQuietly(handle);
+  }
+}
+
+async function removeMultipartSession(
+  directory: string,
+  sessionId: string,
+): Promise<void> {
+  const digest = multipartSessionDigest(sessionId);
+  const entries = await readdir(directory, { withFileTypes: true });
+  const sessionName = `multipart-${digest}.json`;
+  const partPrefix = `multipart-${digest}-part-`;
+  const partNames = entries
+    .map((entry) => entry.name)
+    .filter((name) => name.startsWith(partPrefix))
+    .sort();
+  for (const name of partNames) {
+    await unlinkIfExists(join(directory, name));
+  }
+  await unlinkIfExists(join(directory, sessionName));
+}
+
+function validateMultipartPartInput(part: MultipartPartInput): void {
+  if (
+    !Number.isSafeInteger(part.partNumber) ||
+    part.partNumber < 1 ||
+    part.partNumber > 10_000 ||
+    !Number.isSafeInteger(part.expectedSize) ||
+    part.expectedSize < 0 ||
+    part.expectedSize > 5 * 1024 * 1024 * 1024
+  ) {
+    throw new FilepackError("UPLOAD_PART_INVALID");
+  }
+}
+
+async function hashFile(
+  path: string,
+): Promise<{ readonly etag: string; readonly size: number }> {
+  let handle: FileHandle | undefined;
+  try {
+    handle = await open(path, constants.O_RDONLY | noFollowFlag());
+    const stats = await handle.stat();
+    if (!stats.isFile() || !Number.isSafeInteger(stats.size)) {
+      throw new Error("Local multipart part is invalid.");
+    }
+    const hash = createHash("sha256");
+    const buffer = new Uint8Array(64 * 1024);
+    let position = 0;
+    while (position < stats.size) {
+      const { bytesRead } = await handle.read(
+        buffer,
+        0,
+        Math.min(buffer.byteLength, stats.size - position),
+        position,
+      );
+      if (bytesRead === 0) {
+        throw new Error("Local multipart part is truncated.");
+      }
+      hash.update(buffer.subarray(0, bytesRead));
+      position += bytesRead;
+    }
+    return { etag: `"${hash.digest("hex")}"`, size: stats.size };
+  } catch (cause) {
+    throw storageError(cause);
+  } finally {
+    await closeQuietly(handle);
+  }
+}
+
+async function hashFileRegion(
+  handle: FileHandle,
+  offset: number,
+  size: number,
+): Promise<string> {
+  const hash = createHash("sha256");
+  const buffer = new Uint8Array(64 * 1024);
+  let position = 0;
+  while (position < size) {
+    const { bytesRead } = await handle.read(
+      buffer,
+      0,
+      Math.min(buffer.byteLength, size - position),
+      offset + position,
+    );
+    if (bytesRead === 0) {
+      throw new Error("Local multipart object is truncated.");
+    }
+    hash.update(buffer.subarray(0, bytesRead));
+    position += bytesRead;
+  }
+  return `"${hash.digest("hex")}"`;
+}
+
 function noFollowFlag(): number {
   return typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0;
 }
@@ -411,12 +972,11 @@ function sameFile(left: BigIntStats, right: BigIntStats): boolean {
 }
 
 function createCapability(
-  uploads: ReadonlyMap<string, UploadCapability>,
-  downloads: ReadonlyMap<string, DownloadCapability>,
+  ...registries: readonly ReadonlyMap<string, unknown>[]
 ): string {
   while (true) {
     const capability = randomBytes(32).toString("base64url");
-    if (!uploads.has(capability) && !downloads.has(capability)) {
+    if (registries.every((registry) => !registry.has(capability))) {
       return capability;
     }
   }
@@ -557,6 +1117,38 @@ async function writeStream(
       }
       await writeAll(handle, result.value);
       size += result.value.byteLength;
+    }
+  } catch (cause) {
+    await reader.cancel(cause).catch(() => undefined);
+    throw cause;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+async function writeMultipartStream(
+  handle: FileHandle,
+  body: ReadableStream<Uint8Array>,
+  expectedSize: number,
+): Promise<string> {
+  const reader = body.getReader();
+  const hash = createHash("sha256");
+  let size = 0;
+  try {
+    while (true) {
+      const result = await reader.read();
+      if (result.done) {
+        if (size !== expectedSize) {
+          throw new FilepackError("UPLOAD_PART_INVALID");
+        }
+        return `"${hash.digest("hex")}"`;
+      }
+      size += result.value.byteLength;
+      if (size > expectedSize) {
+        throw new FilepackError("UPLOAD_PART_INVALID");
+      }
+      await writeAll(handle, result.value);
+      hash.update(result.value);
     }
   } catch (cause) {
     await reader.cancel(cause).catch(() => undefined);
@@ -732,6 +1324,16 @@ async function closeQuietly(handle: FileHandle | undefined): Promise<void> {
 
 async function unlinkQuietly(path: string): Promise<void> {
   await unlink(path).catch(() => undefined);
+}
+
+async function unlinkIfExists(path: string): Promise<void> {
+  try {
+    await unlink(path);
+  } catch (cause) {
+    if (!isNodeError(cause, "ENOENT")) {
+      throw cause;
+    }
+  }
 }
 
 async function unlinkStaleTransfer(path: string): Promise<void> {

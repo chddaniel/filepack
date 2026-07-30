@@ -1,6 +1,6 @@
 # ADR 0001 — v0 ships a minimal secure file lifecycle
 
-- Status: accepted
+- Status: accepted; amended by ADRs 0030 and 0031
 - Date: 2026-07-28
 - Decision register: D-001
 

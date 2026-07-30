@@ -35,7 +35,7 @@ describePostgres("native PostgreSQL concurrency", () => {
   beforeEach(async () => {
     await firstDb.execute(
       sql.raw(
-        `TRUNCATE TABLE "filepack_object_cleanup", "filepack_upload_attempts", "filepack_files"`,
+        `TRUNCATE TABLE "filepack_upload_parts", "filepack_object_cleanup", "filepack_upload_attempts", "filepack_files"`,
       ),
     );
   });
@@ -286,6 +286,60 @@ describePostgres("native PostgreSQL concurrency", () => {
       sealedAt: "2026-01-01T00:04:30.000Z",
     });
   });
+
+  it("serializes multipart session and receipt races across connections", async () => {
+    const base = makePair("native-multipart");
+    const pair = {
+      file: base.file,
+      attempt: {
+        ...base.attempt,
+        transferKind: "multipart" as const,
+        partSize: 5 * 1024 * 1024,
+        partCount: 2,
+        completedParts: [],
+      },
+    };
+    await firstStore.createPending(pair);
+    const [left, right] = await Promise.all([
+      firstStore.attachMultipartSession({
+        attemptId: pair.attempt.id,
+        ownerId: pair.attempt.ownerId,
+        sessionId: "native-left",
+      }),
+      secondStore.attachMultipartSession({
+        attemptId: pair.attempt.id,
+        ownerId: pair.attempt.ownerId,
+        sessionId: "native-right",
+      }),
+    ]);
+    expect(left?.state).toBe("active");
+    expect(right?.state).toBe("active");
+    if (left?.state !== "active" || right?.state !== "active") {
+      throw new Error("expected active multipart attempts");
+    }
+    expect(left.attempt).toMatchObject(right.attempt);
+    const receipts = await Promise.all([
+      firstStore.recordMultipartParts({
+        attemptId: pair.attempt.id,
+        ownerId: pair.attempt.ownerId,
+        parts: [{ partNumber: 1, etag: '"same"' }],
+      }),
+      secondStore.recordMultipartParts({
+        attemptId: pair.attempt.id,
+        ownerId: pair.attempt.ownerId,
+        parts: [{ partNumber: 1, etag: '"same"' }],
+      }),
+    ]);
+    expect(receipts).toHaveLength(2);
+    const final = await firstStore.getAttemptForCompletion({
+      attemptId: pair.attempt.id,
+      ownerId: pair.attempt.ownerId,
+    });
+    expect(final).toMatchObject({
+      state: "active",
+      attempt: { completedParts: [{ partNumber: 1, etag: '"same"' }] },
+    });
+  });
 });
 
 function makePair(suffix: string): {
@@ -311,6 +365,7 @@ function makePair(suffix: string): {
       fileId: file.id,
       ownerId: file.ownerId,
       status: "active",
+      transferKind: "single",
       objectKey: `objects/${suffix}`,
       expectedContentType: "text/plain",
       expectedSize: 1,

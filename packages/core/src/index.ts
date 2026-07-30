@@ -11,7 +11,9 @@ export {
   createFilepack,
   type FilepackApi,
   type FilepackConfig,
+  type MultipartOptions,
   type UploadPlan,
+  type UploadStatus,
 } from "./filepack.js";
 export {
   type AuthHook,
@@ -30,10 +32,13 @@ export {
   type IsoTimestamp,
   type JsonPrimitive,
   type JsonValue,
+  type MultipartActiveUploadAttempt,
+  type MultipartPartReceipt,
   type ObjectCleanupTarget,
   type ObjectKey,
   type PendingFileRecord,
   type ReadyFileRecord,
+  type SingleActiveUploadAttempt,
   type TerminalAttemptStatus,
   type TerminalFileRecord,
   type UploadAttemptId,
@@ -54,6 +59,9 @@ export {
   type DownloadBody,
   type InspectedObject,
   type ObjectStorage,
+  type MultipartObjectStorage,
+  type MultipartPartInput,
+  type PreparedMultipartPart,
   type PreparedDownload,
   type PreparedUpload,
 } from "./object-storage.js";
@@ -65,4 +73,4 @@ export {
   type RouteInput,
   type UploadRoute,
 } from "./routes.js";
-export { type UploadTarget } from "./targets.js";
+export { type UploadPartTarget, type UploadTarget } from "./targets.js";

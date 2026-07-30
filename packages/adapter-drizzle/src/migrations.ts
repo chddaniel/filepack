@@ -41,13 +41,31 @@ export const migrationStatements = [
     "created_at" timestamp with time zone NOT NULL,
     "expires_at" timestamp with time zone NOT NULL,
     "delete_after" timestamp with time zone NOT NULL,
+    "transfer_kind" text DEFAULT 'single' NOT NULL,
+    "multipart_session_id" text,
+    "part_size" bigint,
+    "part_count" bigint,
     CONSTRAINT "filepack_upload_attempts_file_fk" FOREIGN KEY ("file_id") REFERENCES "filepack_files"("id") ON DELETE CASCADE,
     CONSTRAINT "filepack_upload_attempts_status_check" CHECK ("status" IN ('active', 'completed', 'failed', 'aborted', 'expired')),
-    CONSTRAINT "filepack_upload_attempts_expected_size_check" CHECK ("expected_size" >= 0)
+    CONSTRAINT "filepack_upload_attempts_expected_size_check" CHECK ("expected_size" >= 0),
+    CONSTRAINT "filepack_upload_attempts_transfer_check" CHECK (
+      ("transfer_kind" = 'single' AND "multipart_session_id" IS NULL AND "part_size" IS NULL AND "part_count" IS NULL)
+      OR ("transfer_kind" = 'multipart' AND "part_size" BETWEEN 5242880 AND 5368709120 AND "part_count" BETWEEN 1 AND 10000)
+    )
   )`,
   `CREATE UNIQUE INDEX IF NOT EXISTS "filepack_upload_attempts_file_idx" ON "filepack_upload_attempts" USING btree ("file_id")`,
   `CREATE UNIQUE INDEX IF NOT EXISTS "filepack_upload_attempts_object_key_idx" ON "filepack_upload_attempts" USING btree ("object_key")`,
   `CREATE INDEX IF NOT EXISTS "filepack_upload_attempts_expiry_idx" ON "filepack_upload_attempts" USING btree ("status", "expires_at", "id")`,
+  `CREATE TABLE IF NOT EXISTS "filepack_upload_parts" (
+    "attempt_id" text NOT NULL,
+    "part_number" bigint NOT NULL,
+    "etag" text NOT NULL,
+    "created_at" timestamp with time zone NOT NULL,
+    CONSTRAINT "filepack_upload_parts_pk" PRIMARY KEY ("attempt_id", "part_number"),
+    CONSTRAINT "filepack_upload_parts_attempt_fk" FOREIGN KEY ("attempt_id") REFERENCES "filepack_upload_attempts"("id") ON DELETE CASCADE,
+    CONSTRAINT "filepack_upload_parts_number_check" CHECK ("part_number" BETWEEN 1 AND 10000),
+    CONSTRAINT "filepack_upload_parts_etag_check" CHECK (char_length("etag") BETWEEN 1 AND 1024)
+  )`,
   `CREATE TABLE IF NOT EXISTS "filepack_object_cleanup" (
     "object_key" text PRIMARY KEY NOT NULL,
     "reason" text NOT NULL,
@@ -55,6 +73,7 @@ export const migrationStatements = [
     "lease_expires_at" timestamp with time zone,
     "delete_after" timestamp with time zone NOT NULL,
     "sealed_at" timestamp with time zone,
+    "multipart_session_id" text,
     "created_at" timestamp with time zone NOT NULL,
     CONSTRAINT "filepack_object_cleanup_reason_check" CHECK ("reason" IN ('upload_failed', 'upload_aborted', 'upload_expired', 'file_deleted')),
     CONSTRAINT "filepack_object_cleanup_lease_check" CHECK (("claim_id" IS NULL) = ("lease_expires_at" IS NULL))
@@ -72,13 +91,49 @@ export const migrationStatements = [
   `ALTER TABLE "filepack_object_cleanup" ALTER COLUMN "delete_after" SET NOT NULL`,
   `DROP INDEX IF EXISTS "filepack_object_cleanup_claim_idx"`,
   `CREATE INDEX IF NOT EXISTS "filepack_object_cleanup_claim_idx" ON "filepack_object_cleanup" USING btree ("sealed_at", "delete_after", "lease_expires_at", "created_at", "object_key")`,
+  `ALTER TABLE "filepack_upload_attempts" ADD COLUMN IF NOT EXISTS "transfer_kind" text DEFAULT 'single'`,
+  `ALTER TABLE "filepack_upload_attempts" ADD COLUMN IF NOT EXISTS "multipart_session_id" text`,
+  `ALTER TABLE "filepack_upload_attempts" ADD COLUMN IF NOT EXISTS "part_size" bigint`,
+  `ALTER TABLE "filepack_upload_attempts" ADD COLUMN IF NOT EXISTS "part_count" bigint`,
+  `UPDATE "filepack_upload_attempts" SET "transfer_kind" = 'single' WHERE "transfer_kind" IS NULL`,
+  `ALTER TABLE "filepack_upload_attempts" ALTER COLUMN "transfer_kind" SET DEFAULT 'single'`,
+  `ALTER TABLE "filepack_upload_attempts" ALTER COLUMN "transfer_kind" SET NOT NULL`,
+  `DO $$ BEGIN
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_constraint
+      WHERE conname = 'filepack_upload_attempts_transfer_check'
+        AND conrelid = 'filepack_upload_attempts'::regclass
+    ) THEN
+      ALTER TABLE "filepack_upload_attempts" ADD CONSTRAINT "filepack_upload_attempts_transfer_check" CHECK (
+        ("transfer_kind" = 'single' AND "multipart_session_id" IS NULL AND "part_size" IS NULL AND "part_count" IS NULL)
+        OR ("transfer_kind" = 'multipart' AND "part_size" BETWEEN 5242880 AND 5368709120 AND "part_count" BETWEEN 1 AND 10000)
+      );
+    END IF;
+  END $$`,
+  `CREATE TABLE IF NOT EXISTS "filepack_upload_parts" (
+    "attempt_id" text NOT NULL,
+    "part_number" bigint NOT NULL,
+    "etag" text NOT NULL,
+    "created_at" timestamp with time zone NOT NULL,
+    CONSTRAINT "filepack_upload_parts_pk" PRIMARY KEY ("attempt_id", "part_number"),
+    CONSTRAINT "filepack_upload_parts_attempt_fk" FOREIGN KEY ("attempt_id") REFERENCES "filepack_upload_attempts"("id") ON DELETE CASCADE,
+    CONSTRAINT "filepack_upload_parts_number_check" CHECK ("part_number" BETWEEN 1 AND 10000),
+    CONSTRAINT "filepack_upload_parts_etag_check" CHECK (char_length("etag") BETWEEN 1 AND 1024)
+  )`,
+  `ALTER TABLE "filepack_object_cleanup" ADD COLUMN IF NOT EXISTS "multipart_session_id" text`,
 ] as const;
 
 /** Additive D-028 migration for hosts upgrading an existing M2 schema. */
-export const d028MigrationStatements = migrationStatements.slice(-10);
+export const d028MigrationStatements = migrationStatements.slice(10, 20);
+
+/** Additive D-031 migration for hosts upgrading a D-028 schema. */
+export const d031MigrationStatements = migrationStatements.slice(20);
 
 /** Additive D-028 PostgreSQL migration text. */
 export const d028MigrationSql = `${d028MigrationStatements.join(";\n\n")};\n`;
+
+/** Additive D-031 PostgreSQL migration text. */
+export const d031MigrationSql = `${d031MigrationStatements.join(";\n\n")};\n`;
 
 /** Reference PostgreSQL migration text; hosts remain responsible for applying it. */
 export const migrationSql = `${migrationStatements.join(";\n\n")};\n`;

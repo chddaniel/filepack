@@ -198,6 +198,98 @@ describe("Filepack Web handler", () => {
     expect(fixture.authCalls()).toBe(6);
   });
 
+  it("routes multipart recovery, part transfer, receipts, and completion", async () => {
+    const records = new FakeFileRecordStore();
+    const storage = new FakeObjectStorage();
+    let authCalls = 0;
+    const api = createFilepack({
+      records,
+      storage,
+      multipart: { thresholdBytes: 1 },
+      routes: {
+        large: route({
+          accepts: ["application/octet-stream"],
+          maxFileSize: 10,
+          maxFileCount: 1,
+        }),
+      },
+    });
+    const handler = api.handler({
+      auth() {
+        authCalls += 1;
+        return actor;
+      },
+    });
+    const created = await handler.POST(
+      jsonRequest("/api/filepack/uploads", "POST", {
+        route: "large",
+        files: [
+          { name: "resume.bin", type: "application/octet-stream", size: 2 },
+        ],
+      }),
+    );
+    const createdBody = (await json(created)) as {
+      readonly plans: readonly {
+        readonly attemptId: string;
+        readonly target: { readonly kind: string; readonly partCount: number };
+      }[];
+    };
+    const plan = createdBody.plans[0];
+    expect(created.status).toBe(201);
+    expect(plan?.target).toMatchObject({ kind: "multipart", partCount: 1 });
+    if (plan === undefined) {
+      throw new Error("expected multipart plan");
+    }
+    const status = await handler.GET(
+      request(`/api/filepack/uploads/${plan.attemptId}`, { method: "GET" }),
+    );
+    expect(status.status).toBe(200);
+    const prepared = await handler.POST(
+      jsonRequest(
+        `/api/filepack/uploads/${plan.attemptId}/parts/prepare`,
+        "POST",
+        { partNumbers: [1] },
+      ),
+    );
+    const preparedBody = (await json(prepared)) as {
+      readonly targets: readonly {
+        readonly partNumber: number;
+        readonly url: string;
+        readonly headers: Readonly<Record<string, string>>;
+      }[];
+    };
+    const target = preparedBody.targets[0];
+    if (target === undefined) {
+      throw new Error("expected part target");
+    }
+    const uploaded = await handler.PUT(
+      request(target.url, {
+        method: "PUT",
+        headers: {
+          ...target.headers,
+          "content-type": "application/octet-stream",
+        },
+        body: new Uint8Array([1, 2]),
+      }),
+    );
+    expect(uploaded.status).toBe(204);
+    const etag = uploaded.headers.get("etag");
+    expect(etag).not.toBeNull();
+    const recorded = await handler.POST(
+      jsonRequest(
+        `/api/filepack/uploads/${plan.attemptId}/parts/record`,
+        "POST",
+        { parts: [{ partNumber: 1, etag }] },
+      ),
+    );
+    expect(recorded.status).toBe(200);
+    const completed = await handler.POST(
+      jsonRequest(`/api/filepack/uploads/${plan.attemptId}/complete`, "POST"),
+    );
+    expect(completed.status).toBe(200);
+    expect(authCalls).toBe(5);
+  });
+
   it("keeps handler base-path overrides isolated", async () => {
     const fixture = setup();
     const first = fixture.api.handler({ auth: () => actor, basePath: "/one/" });
@@ -231,7 +323,12 @@ describe("Filepack Web handler", () => {
     };
     expect(firstBody.plans[0]?.target.url).toMatch(/^\/one\/uploads\//);
     expect(secondBody.plans[0]?.target.url).toMatch(/^\/two\/uploads\//);
-    expect(directPlans[0]?.target.url).toMatch(/^\/api\/filepack\/uploads\//);
+    const directTarget = directPlans[0]?.target;
+    expect(directTarget?.kind).toBe("single");
+    if (directTarget?.kind !== "single") {
+      throw new Error("expected single upload target");
+    }
+    expect(directTarget.url).toMatch(/^\/api\/filepack\/uploads\//);
   });
 
   it("serializes direct storage targets without proxying them", async () => {

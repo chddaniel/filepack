@@ -7,6 +7,9 @@ import type {
   FileRecord,
   FileRecordStore,
   IsoTimestamp,
+  MultipartObjectStorage,
+  MultipartPartInput,
+  MultipartPartReceipt,
   ObjectCleanupClaim,
   ObjectCleanupTarget,
   ObjectKey,
@@ -19,6 +22,7 @@ import type {
   TerminalAttemptStatus,
   UploadAttemptId,
 } from "../src/index.js";
+import { FilepackError } from "../src/index.js";
 import type {
   DirectPreparedDownload,
   DirectPreparedUpload,
@@ -40,8 +44,26 @@ interface DownloadCapability {
   readonly expiresAt: IsoTimestamp;
 }
 
+interface FakeMultipartSession {
+  readonly objectKey: ObjectKey;
+  readonly contentType: string;
+  readonly parts: Map<
+    number,
+    { readonly bytes: Uint8Array; readonly etag: string }
+  >;
+}
+
+interface FakeMultipartCapability {
+  readonly objectKey: ObjectKey;
+  readonly sessionId: string;
+  readonly partNumber: number;
+  readonly expectedSize: number;
+  readonly expiresAt: IsoTimestamp;
+}
+
 /** Deterministic private ObjectStorage implementation used by M1 contract tests. */
 export class FakeObjectStorage implements ObjectStorage {
+  readonly multipart: MultipartObjectStorage = this;
   readonly objects = new Map<ObjectKey, StoredObject>();
   readonly deletedObjectKeys: ObjectKey[] = [];
   readonly sealedObjectKeys: ObjectKey[] = [];
@@ -59,6 +81,11 @@ export class FakeObjectStorage implements ObjectStorage {
 
   private readonly uploads = new Map<string, UploadCapability>();
   private readonly downloads = new Map<string, DownloadCapability>();
+  private readonly multipartSessions = new Map<string, FakeMultipartSession>();
+  private readonly multipartCapabilities = new Map<
+    string,
+    FakeMultipartCapability
+  >();
   private capabilitySequence = 0;
 
   async prepareUpload(input: {
@@ -187,6 +214,141 @@ export class FakeObjectStorage implements ObjectStorage {
     });
   }
 
+  async createMultipartUpload(input: {
+    readonly objectKey: ObjectKey;
+    readonly contentType: string;
+  }): Promise<{ readonly sessionId: string }> {
+    const sessionId = this.nextCapability("multipart-session");
+    this.multipartSessions.set(sessionId, {
+      objectKey: input.objectKey,
+      contentType: input.contentType,
+      parts: new Map(),
+    });
+    return { sessionId };
+  }
+
+  async prepareMultipartParts(input: {
+    readonly objectKey: ObjectKey;
+    readonly sessionId: string;
+    readonly parts: readonly MultipartPartInput[];
+    readonly expiresAt: IsoTimestamp;
+  }): Promise<
+    readonly {
+      readonly partNumber: number;
+      readonly kind: "handler";
+      readonly capability: string;
+      readonly expiresAt: IsoTimestamp;
+    }[]
+  > {
+    const session = this.multipartSessions.get(input.sessionId);
+    if (session?.objectKey !== input.objectKey) {
+      throw new Error("invalid multipart session");
+    }
+    return input.parts.map((part) => {
+      const capability = this.nextCapability("multipart-part");
+      this.multipartCapabilities.set(capability, {
+        objectKey: input.objectKey,
+        sessionId: input.sessionId,
+        partNumber: part.partNumber,
+        expectedSize: part.expectedSize,
+        expiresAt: input.expiresAt,
+      });
+      return {
+        partNumber: part.partNumber,
+        kind: "handler" as const,
+        capability,
+        expiresAt: input.expiresAt,
+      };
+    });
+  }
+
+  async writeMultipartPart(input: {
+    readonly capability: string;
+    readonly objectKey: ObjectKey;
+    readonly sessionId: string;
+    readonly partNumber: number;
+    readonly contentType: string;
+    readonly body: ReadableStream<Uint8Array>;
+  }): Promise<{ readonly etag: string }> {
+    const grant = this.multipartCapabilities.get(input.capability);
+    const session = this.multipartSessions.get(input.sessionId);
+    if (
+      grant === undefined ||
+      session === undefined ||
+      grant.objectKey !== input.objectKey ||
+      grant.sessionId !== input.sessionId ||
+      grant.partNumber !== input.partNumber ||
+      session.contentType !== input.contentType ||
+      Date.parse(grant.expiresAt) <= Date.now()
+    ) {
+      throw new Error("invalid multipart capability");
+    }
+    const bytes = await readStream(input.body);
+    if (bytes.byteLength !== grant.expectedSize) {
+      throw new Error("invalid multipart part size");
+    }
+    const etag = `"fake-${input.partNumber}-${bytes.byteLength}"`;
+    session.parts.set(input.partNumber, { bytes, etag });
+    return { etag };
+  }
+
+  async completeMultipartUpload(input: {
+    readonly objectKey: ObjectKey;
+    readonly sessionId: string;
+    readonly parts: readonly {
+      readonly partNumber: number;
+      readonly etag: string;
+    }[];
+  }): Promise<void> {
+    const session = this.multipartSessions.get(input.sessionId);
+    if (session === undefined) {
+      if (this.objects.has(input.objectKey)) {
+        return;
+      }
+      throw new Error("missing multipart session");
+    }
+    if (
+      session.objectKey !== input.objectKey ||
+      this.objects.has(input.objectKey)
+    ) {
+      throw new Error("multipart publication conflict");
+    }
+    const bodies = input.parts.map((part, index) => {
+      const stored = session.parts.get(part.partNumber);
+      if (
+        part.partNumber !== index + 1 ||
+        stored === undefined ||
+        stored.etag !== part.etag
+      ) {
+        throw new Error("invalid multipart receipt");
+      }
+      return stored.bytes;
+    });
+    const size = bodies.reduce((total, bytes) => total + bytes.byteLength, 0);
+    const bytes = new Uint8Array(size);
+    let offset = 0;
+    for (const body of bodies) {
+      bytes.set(body, offset);
+      offset += body.byteLength;
+    }
+    this.objects.set(input.objectKey, {
+      bytes,
+      contentType: session.contentType,
+    });
+    this.multipartSessions.delete(input.sessionId);
+  }
+
+  async abortMultipartUpload(input: {
+    readonly objectKey: ObjectKey;
+    readonly sessionId: string;
+  }): Promise<void> {
+    const session = this.multipartSessions.get(input.sessionId);
+    if (session !== undefined && session.objectKey !== input.objectKey) {
+      throw new Error("multipart session binding mismatch");
+    }
+    this.multipartSessions.delete(input.sessionId);
+  }
+
   seedObject(
     objectKey: ObjectKey,
     bytes: Uint8Array,
@@ -247,7 +409,7 @@ export class FakeObjectStorage implements ObjectStorage {
 }
 
 interface StoredAttempt {
-  readonly attempt: ActiveUploadAttempt;
+  attempt: ActiveUploadAttempt;
   status: "active" | TerminalAttemptStatus | "completed";
 }
 
@@ -317,6 +479,64 @@ export class FakeFileRecordStore implements FileRecordStore {
   }): Promise<ActiveUploadAttempt | null> {
     const stored = this.attempts.get(input.attemptId);
     return stored?.status === "active" ? stored.attempt : null;
+  }
+
+  async attachMultipartSession(input: {
+    readonly attemptId: UploadAttemptId;
+    readonly ownerId: string;
+    readonly sessionId: string;
+  }): Promise<AttemptForCompletion> {
+    const stored = this.attempts.get(input.attemptId);
+    if (stored === undefined || stored.attempt.ownerId !== input.ownerId) {
+      return null;
+    }
+    if (stored.status !== "active") {
+      return this.getAttemptForCompletion(input);
+    }
+    if (stored.attempt.transferKind !== "multipart") {
+      throw new Error("not multipart");
+    }
+    if (stored.attempt.multipartSessionId === undefined) {
+      stored.attempt = {
+        ...stored.attempt,
+        multipartSessionId: input.sessionId,
+      };
+    }
+    return { state: "active", attempt: stored.attempt };
+  }
+
+  async recordMultipartParts(input: {
+    readonly attemptId: UploadAttemptId;
+    readonly ownerId: string;
+    readonly parts: readonly MultipartPartReceipt[];
+  }): Promise<AttemptForCompletion> {
+    const stored = this.attempts.get(input.attemptId);
+    if (stored === undefined || stored.attempt.ownerId !== input.ownerId) {
+      return null;
+    }
+    if (stored.status !== "active") {
+      return this.getAttemptForCompletion(input);
+    }
+    if (stored.attempt.transferKind !== "multipart") {
+      throw new Error("not multipart");
+    }
+    const receipts = new Map(
+      stored.attempt.completedParts.map((part) => [part.partNumber, part.etag]),
+    );
+    for (const part of input.parts) {
+      const existing = receipts.get(part.partNumber);
+      if (existing !== undefined && existing !== part.etag) {
+        throw new FilepackError("UPLOAD_PART_CONFLICT");
+      }
+      receipts.set(part.partNumber, part.etag);
+    }
+    stored.attempt = {
+      ...stored.attempt,
+      completedParts: [...receipts]
+        .sort(([left], [right]) => left - right)
+        .map(([partNumber, etag]) => ({ partNumber, etag })),
+    };
+    return { state: "active", attempt: stored.attempt };
   }
 
   async completeAttempt(input: {
@@ -679,6 +899,10 @@ function cleanupTarget(
           ? "upload_expired"
           : "upload_failed",
     deleteAfter: attempt.deleteAfter,
+    ...(attempt.transferKind === "multipart" &&
+    attempt.multipartSessionId !== undefined
+      ? { multipartSessionId: attempt.multipartSessionId }
+      : {}),
   };
 }
 

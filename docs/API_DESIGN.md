@@ -1,6 +1,6 @@
 # Filepack API design
 
-> Status: public TypeScript contract implemented through D-029. Exact
+> Status: server TypeScript contract implemented through D-032 M5A. Exact
 > declarations live in `API_REFERENCE.md`.
 
 ## Router declaration
@@ -56,13 +56,14 @@ owner-scoped and has no broadening hook in v0.
 ## Approved M1 names
 
 - Factory: `createFilepack`
-- Direct API: `createUploadPlans`, `completeUpload`, `abortUpload`, `getFile`,
+- Direct API: `createUploadPlans`, `getUploadStatus`, `prepareUploadParts`,
+  `recordUploadParts`, `completeUpload`, `abortUpload`, `getFile`,
   `listFiles`, `prepareFileDownload`, `deleteFile`, `reapExpiredUploads`,
   `runObjectCleanup`, and `reconcileReadyFiles`
 - Record and storage operations: exact declarations in `API_REFERENCE.md`
 - Errors: exact codes and class declaration in `ERRORS.md`
 
-Browser-client factory and operation names remain deferred to M5.
+Browser-client factory and operation names remain deferred to M5B.
 
 ## Handler boundary
 
@@ -101,6 +102,13 @@ inspection. A completed attempt supplies the same ready record for idempotent
 retry; terminal attempts remain terminal and include their durable cleanup
 target so trusted sealing can retry. The store still exposes no generic attempt
 CRUD.
+
+Multipart plans expose only part geometry and expiry. Status exposes completed
+part numbers. Prepare and record accept at most 16 parts per call. Local part
+targets use
+`PUT {basePath}/uploads/{attemptId}/parts/{partNumber}/content`; direct part
+targets stay provider signed. Object keys and provider session IDs never enter
+public responses.
 
 ## Browser client boundary
 

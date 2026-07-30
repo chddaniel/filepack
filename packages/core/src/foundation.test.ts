@@ -398,6 +398,7 @@ describe("handler target projection", () => {
         basePath,
       ),
     ).toEqual({
+      kind: "single",
       url: "/filepack/uploads/attempt%20%2F%20one/content",
       method: "PUT",
       headers: { "x-filepack-upload-capability": "secret" },

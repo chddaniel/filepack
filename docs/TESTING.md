@@ -1,8 +1,8 @@
 # Filepack testing strategy
 
 > Status: approved in D-015. M1 runner-neutral suites, M2 record-adapter
-> coverage, M3 storage coverage, and M4 handler coverage are implemented
-> through D-029.
+> coverage, M3 storage coverage, M4 handler coverage, and M5A multipart server
+> coverage are implemented through D-032.
 
 Every critical invariant needs fresh evidence:
 
@@ -16,16 +16,23 @@ Every critical invariant needs fresh evidence:
 - Settlement recovery: late capability replay, terminal marker replacement,
   delayed-stream publication races, seal/defer/delete failure recovery, and
   generation-bound cleanup deferral.
+- Multipart lifecycle: threshold selection, geometry limits, safe status,
+  bounded part batches, receipt conflict/idempotency, ordered completion,
+  abort/expiry cleanup, and completion races.
+- Multipart adapter recovery: shared capability suite, local restart, durable
+  record resume, session CAS races, exact-object crash completion, unrelated
+  object preservation, strict abort I/O failure, late part-target rejection,
+  and abort retry.
 - Local transfer security: exact paths/header, active-only lookup, capability
   binding, content-type match, terminal rejection, and abort/expiry races.
-- Browser client: XHR progress, abort, completion retry, `412`, concurrency,
-  partial failure.
+- Browser client: XHR progress, pause/resume, completion retry, bounded part
+  concurrency, partial failure, and reload recovery remain M5B.
 - S3-compatible integration: real endpoint/service, signed PUT, create-only
   condition, CORS assumptions, verification, and attachment downloads.
 - Type tests: route-name/input inference and no runtime server import in browser client.
 - Strict route-type tests: route-specific authorization input remains narrow
   while `typeof routes` satisfies `FilepackRouter` without callback bivariance.
-- Chatpack helper integration: ready-only attachments, dual authorization, unavailable state, no cascade.
+- Chatpack integration tests belong to external `chatpack/file`.
 - Package/export tests and docs/example typecheck smoke tests.
 
 Default CI stays fast and self-contained. Real S3-compatible tests run in an
@@ -38,11 +45,29 @@ SigV4 PUT/GET/HEAD/delete requests, MIME-signature rejection, create-only
 Local runs enable it
 with `FILEPACK_S3_INTEGRATION=1` plus the documented endpoint credentials.
 
+M5A adds multipart execution to the fast fixture and MinIO suite. On
+2026-07-30, all eight MinIO integration cases passed and the credentialed R2
+proof passed conditional final publication plus existing-key non-overwrite.
+The AWS proof ran but could not start because the configured bucket did not
+exist. ADR 0033 moves that credentialed AWS proof to the M7 release gate. It is
+unexecuted provider behavior, not passed coverage.
+
+The fast HTTP fixture distinguishes `409 ConditionalRequestConflict` from `412
+PreconditionFailed`. It proves terminal `409` signaling, existing-object
+preservation, required `412` session abort, and abort-failure propagation. A
+core regression proves that an absent object after `409` cannot loop through
+`OBJECT_NOT_READY`; the attempt stays failed. Core also proves that a successful
+multipart completion with no inspected object fails durably, and that a cleanup
+failure retries settlement without repeating provider completion. These tests
+do not replace credentialed provider evidence.
+
 M2 runs every record-store contract against memory and PGlite. A separate
 PostgreSQL CI job uses independent driver connections to prove row-lock and
 `SKIP LOCKED` behavior for lifecycle and cleanup workers. Local runs enable it
 with `FILEPACK_POSTGRES_URL`. PGlite also applies the additive D-028 migration
-to an M2-shaped schema and verifies linked and orphan cleanup backfills.
+to an M2-shaped schema and verifies linked and orphan cleanup backfills. It
+also applies D-031. Native PostgreSQL proves multipart session and receipt
+write races through independent connections.
 
 M4 runs real `Request` and `Response` tests for strict routing, auth count,
 safe serialization, streamed JSON limits, local capability transfer, base-path
