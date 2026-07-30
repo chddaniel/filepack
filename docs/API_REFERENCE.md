@@ -1,7 +1,7 @@
 # Filepack API reference
 
-> Status: server contracts, record adapters, object-storage adapters, and Web
-> handler are implemented through D-032 M5A. M5B adds the browser client.
+> Status: server contracts, adapters, Web handler, and browser client are
+> implemented through D-034 M5B.
 
 ## Shared types
 
@@ -890,6 +890,114 @@ All verb aliases reference the same dispatcher. Control routes call `auth`
 exactly once. Local upload and download capability routes do not call `auth`.
 See [`UPLOAD_PROTOCOL.md`](./UPLOAD_PROTOCOL.md) for exact paths, JSON shapes,
 limits, and status codes. Maintenance operations remain direct-only.
+
+## Browser client
+
+`@filepack/client` imports router and file shapes as types only. Its built
+JavaScript has no runtime dependency on core.
+
+```ts
+export type UploadSource =
+  | File
+  | { readonly blob: Blob; readonly name: string };
+
+export type UploadProgressPhase =
+  | "planning"
+  | "uploading"
+  | "recording"
+  | "completing"
+  | "paused"
+  | "aborting"
+  | "completed"
+  | "aborted"
+  | "failed";
+
+export interface UploadProgressEvent {
+  readonly index: number;
+  readonly source: UploadSource;
+  readonly attemptId?: string;
+  readonly phase: UploadProgressPhase;
+  readonly transferredBytes: number;
+  readonly confirmedBytes: number;
+  readonly totalBytes: number;
+  readonly percentage: number;
+}
+
+export type UploadResult =
+  | {
+      readonly status: "completed";
+      readonly source: UploadSource;
+      readonly attemptId: string;
+      readonly file: FilepackFile;
+    }
+  | {
+      readonly status: "aborted";
+      readonly source: UploadSource;
+      readonly attemptId: string;
+    }
+  | {
+      readonly status: "failed";
+      readonly source: UploadSource;
+      readonly attemptId?: string;
+      readonly error: FilepackClientError;
+    };
+
+export interface UploadTask {
+  readonly result: Promise<readonly UploadResult[]>;
+  pause(): void;
+  resume(): void;
+  cancel(): void;
+}
+
+export interface FilepackClientOptions {
+  readonly basePath?: string;
+  readonly maxConcurrentFiles?: number;
+  /** Task-global bound across all multipart files. */
+  readonly maxConcurrentParts?: number;
+  readonly controlHeaders?:
+    | HeadersInit
+    | (() => HeadersInit | Promise<HeadersInit>);
+  readonly controlFetch?: typeof globalThis.fetch;
+  readonly xhrFactory?: () => XMLHttpRequest;
+}
+
+export interface FilepackClient<TRouter extends FilepackRouter> {
+  upload<TRoute extends keyof TRouter & string>(
+    input: UploadInput<TRouter, TRoute>,
+  ): UploadTask;
+
+  resumeUpload(input: {
+    readonly attemptId: string;
+    readonly file: UploadSource;
+    readonly signal?: AbortSignal;
+    readonly onProgress?: (event: UploadProgressEvent) => void;
+  }): UploadTask;
+}
+
+export declare function createFilepackClient<TRouter extends FilepackRouter>(
+  options?: FilepackClientOptions,
+): FilepackClient<TRouter>;
+```
+
+`UploadInput` requires route input only when that route has a schema. Results
+preserve source order and permit partial success. Defaults are three concurrent
+files and four concurrent multipart parts. The part limit is task-global across
+all multipart files. Accepted concurrency is a positive integer no greater than 32.
+
+Control calls use `fetch`; target PUTs use XHR. Fixed bounded retries apply only
+to safe idempotent control calls and ambiguous transfers. Plan creation is not
+retried. Single PUT `412` calls completion instead of sending bytes again.
+Multipart prepares and records at most 16 parts per call, requires a printable
+non-empty `ETag`, and uploads only server-reported missing parts.
+
+Transferred progress is browser-observed. Confirmed progress means a durable
+part receipt or final completion. Pause stops XHR only and keeps the attempt
+active. Cancel interrupts ordinary control requests and retry delays, then uses
+a separate request to abort each known attempt. An aborted result requires
+confirmed server abort; otherwise the client returns retryable
+`UPLOAD_ABORT_UNCONFIRMED`. The base path must be a strict same-origin path.
+Reload recovery supports active multipart attempts only and checks supplied
+size and MIME type before transfer.
 
 ## Adapter testing subpath
 

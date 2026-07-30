@@ -1,8 +1,8 @@
 # Filepack testing strategy
 
 > Status: approved in D-015. M1 runner-neutral suites, M2 record-adapter
-> coverage, M3 storage coverage, M4 handler coverage, and M5A multipart server
-> coverage are implemented through D-032.
+> coverage, M3 storage coverage, M4 handler coverage, M5A multipart server
+> coverage, and M5B browser coverage are implemented through D-034.
 
 Every critical invariant needs fresh evidence:
 
@@ -25,8 +25,10 @@ Every critical invariant needs fresh evidence:
   and abort retry.
 - Local transfer security: exact paths/header, active-only lookup, capability
   binding, content-type match, terminal rejection, and abort/expiry races.
-- Browser client: XHR progress, pause/resume, completion retry, bounded part
-  concurrency, partial failure, and reload recovery remain M5B.
+- Browser client: XHR progress, header isolation, `412`, pause/resume, late
+  events, confirmed abort, abort failure, exact part slicing, `ETag`, bounded
+  file/part concurrency, task-global part limits, prompt control cancellation,
+  same-origin base-path validation, partial failure, and reload recovery.
 - S3-compatible integration: real endpoint/service, signed PUT, create-only
   condition, CORS assumptions, verification, and attachment downloads.
 - Type tests: route-name/input inference and no runtime server import in browser client.
@@ -74,3 +76,10 @@ safe serialization, streamed JSON limits, local capability transfer, base-path
 isolation, retry semantics, and download headers. A package integration test
 uses concrete local storage and memory record adapters for upload,
 verification, download, and deletion.
+
+M5B has deterministic XHR and control seams for network, timing, progress, and
+race tests. Type tests prove route-name and route-input inference. A build test
+proves emitted JavaScript has no runtime `@filepack/core` import. One integration
+test runs the same public client call through a real core handler with memory
+records and local storage, then through a direct S3-compatible target shape.
+Real browser CORS smoke remains part of M7 release evidence.

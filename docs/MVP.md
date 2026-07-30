@@ -1,9 +1,9 @@
 # Filepack — v0 MVP
 
 > Status: approved v0 target. The server lifecycle, record adapters,
-> object-storage adapters, and Web handler are implemented through D-032 M5A.
+> object-storage adapters, Web handler, and browser client are implemented through D-034 M5B.
 > D-030 moves Chatpack integration out of Filepack. M5A implements the D-031
-> server-side multipart resumability foundation. The browser client remains.
+> server-side multipart resumability foundation. D-034 fixes the browser client.
 
 ## Goal
 
@@ -79,7 +79,7 @@ router alias; they do not import a server instance at runtime.
 The core factory is `createFilepack`; its direct lifecycle operations are
 implemented in M1. Local, S3, and R2 adapter configuration is implemented in
 M3, including settlement-aware cleanup from D-028. D-029 fixes handler paths
-and serialization. Browser-client names remain pending.
+and serialization. D-034 fixes browser-client names and task behavior.
 
 ```ts
 import { z } from "zod";
@@ -105,11 +105,14 @@ The memory record store is for tests and local development. Production apps
 must use persistent records.
 
 ```ts
-const file = await filepackClient.upload(selectedFile, {
+const task = filepackClient.upload({
   route: "messageAttachment",
-  metadata: { conversationId },
-  onProgress: ({ percentage }) => {},
+  input: { conversationId },
+  files: [selectedFile],
+  onProgress: ({ transferredBytes, confirmedBytes }) => {},
 });
+
+const results = await task.result;
 ```
 
 ## External Chatpack handoff

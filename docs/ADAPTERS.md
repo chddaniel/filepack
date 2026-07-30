@@ -1,6 +1,7 @@
 # Filepack adapter contracts
 
-> Status: record and storage adapters are implemented through D-032 M5A. Exact
+> Status: adapters are implemented through D-032 M5A and consumed by the D-034
+> browser client. Exact
 > TypeScript shapes live in `API_REFERENCE.md`.
 
 ## ObjectStorage
@@ -57,6 +58,11 @@ and abort the losing session before returning for core inspection.
 Both packages convert provider or filesystem failures to stable Filepack
 errors. `inspectObject` returns `null` only for an absent object. See
 [`OBJECT_STORAGE.md`](./OBJECT_STORAGE.md) for setup.
+
+The browser client does not branch on adapter type. Local handler targets and
+direct S3/R2 targets share one upload task. Adapter target headers are copied to
+XHR exactly; authenticated control headers are not. Multipart direct adapters
+must expose each successful part ETag through browser CORS.
 
 ## Required adapter tests
 

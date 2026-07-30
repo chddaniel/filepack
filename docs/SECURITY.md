@@ -1,7 +1,7 @@
 # Filepack security
 
-> Status: core validation, record adapters, storage adapters, and Web handler
-> are implemented through D-032 M5A.
+> Status: core validation, adapters, Web handler, and browser client are
+> implemented through D-034 M5B.
 
 ## Trust boundary
 
@@ -37,6 +37,12 @@ object keys, owner IDs, provider data, or credentials.
 
 The host remains responsible for session security, CSRF protection, rate
 limits, quotas, request logging, and deployment CORS policy.
+
+The browser client keeps host control headers separate from target headers.
+It accepts only known safe server error codes and does not expose unknown error
+messages. A local XHR stop is not reported as an aborted attempt until the
+authenticated server abort succeeds. Failed abort confirmation retains the
+attempt ID for recovery and leaves expiry cleanup as the durable fallback.
 
 Local storage hashes object keys into fixed filenames and publishes completed
 objects atomically. Temporary files use create-exclusive, no-follow opens and

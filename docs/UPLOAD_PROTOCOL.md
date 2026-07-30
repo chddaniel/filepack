@@ -1,6 +1,6 @@
 # Filepack v0 upload protocol
 
-> Status: server protocol implemented through D-032 M5A.
+> Status: server protocol and browser orchestration implemented through D-034 M5B.
 
 ## Boundary
 
@@ -191,6 +191,22 @@ The client uses XHR for PUT progress and cancellation, then `fetch` for
 control operations. The host configures S3/R2 CORS to allow PUT from intended
 origins and the signed request headers and to expose `ETag`. No storage
 credential is sent to the browser.
+
+Control headers apply only to Filepack handler requests. They are never copied
+to direct or local target PUT requests. Complete and abort use JSON content type
+with no request body, as required by the handler.
+
+Planning is not retried after an ambiguous response because it is not
+idempotent. Single transfer ambiguity and `412` call completion before another
+PUT. Multipart prepares and records no more than 16 parts per call. It slices
+the original Blob at exact server geometry, records exposed printable ETags,
+and uses status to recover durable receipts after ambiguous control responses.
+
+Pause aborts active XHR requests without aborting the attempt. Resume continues
+missing multipart parts or completes an ambiguous single PUT. Cancel aborts
+known attempts through the server. Only a confirmed server response produces
+an `aborted` result. Reload recovery checks size and MIME type and supports only
+multipart attempts; Filepack does not persist browser bytes.
 
 See [`OBJECT_STORAGE.md`](./OBJECT_STORAGE.md) for AWS S3 and Cloudflare R2
 permissions and CORS examples.

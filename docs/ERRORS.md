@@ -1,6 +1,6 @@
 # Filepack errors and recovery
 
-> Status: stable errors and HTTP mapping are implemented through D-032 M5A.
+> Status: server and browser errors are implemented through D-034 M5B.
 
 Every expected failure is a `FilepackError` with stable machine-readable code,
 safe message, retryability, and server-only underlying cause. Handler JSON and
@@ -122,3 +122,23 @@ Trusted reconciliation traverses ready records through a maintenance-only
 cursor and detects records whose object is absent. This traversal never
 broadens owner-scoped application listing. Automation cadence and operator
 tooling remain implementation decisions.
+
+## Browser client errors
+
+`FilepackClientErrorCode` includes every server `FilepackErrorCode` plus:
+
+- `INVALID_CLIENT_CONFIGURATION`
+- `INVALID_UPLOAD_SOURCE`
+- `CLIENT_NETWORK_ERROR`
+- `CLIENT_PROTOCOL_ERROR`
+- `UPLOAD_TRANSFER_FAILED`
+- `UPLOAD_PART_ETAG_MISSING`
+- `UPLOAD_CANCELLED`
+- `UPLOAD_ABORT_UNCONFIRMED`
+- `UPLOAD_RESUME_UNSUPPORTED`
+
+The client accepts only known server codes from an error envelope. An unknown
+code or malformed response becomes `CLIENT_PROTOCOL_ERROR`; provider bodies and
+unknown messages do not pass through. `UPLOAD_ABORT_UNCONFIRMED` is retryable
+and retains the known attempt ID in its per-file result. It does not claim the
+server attempt is aborted.

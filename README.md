@@ -23,6 +23,7 @@ Official Turborepo scaffold with pnpm workspaces:
 - `apps/docs` — documentation site
 - `apps/web` — playground application
 - `packages/core` — framework-neutral lifecycle, handler, and adapter contracts
+- `packages/client` — headless typed browser upload orchestration
 - `packages/adapter-memory` — development and test record persistence
 - `packages/adapter-drizzle` — transactional PostgreSQL record persistence
 - `packages/storage-local` — development-only local object storage
@@ -53,7 +54,7 @@ pnpm --filter filepack-docs dev
 
 ```text
 @filepack/core                 # lifecycle, Web handler, multipart server foundation
-@filepack/client
+@filepack/client               # typed browser upload, progress, pause, and resume
 @filepack/storage-s3           # implemented in M3
 @filepack/storage-local        # implemented in M3
 @filepack/adapter-memory       # implemented in M2
@@ -69,3 +70,29 @@ completed-part receipts, not browser bytes.
 Filepack core remains independent. Chatpack owns its optional `chatpack/file`
 integration. Filepack retains the versioned attachment-reference design in
 [`docs/CHATPACK.md`](./docs/CHATPACK.md).
+
+## Browser upload
+
+```ts
+import { createFilepackClient } from "@filepack/client";
+import type { AppFilepackRouter } from "./filepack-server.js";
+
+const client = createFilepackClient<AppFilepackRouter>({
+  basePath: "/api/filepack",
+});
+
+const task = client.upload({
+  route: "messageAttachment",
+  input: { conversationId: "conversation-1" },
+  files: [selectedFile],
+  onProgress: ({ transferredBytes, confirmedBytes }) => {
+    console.log(transferredBytes, confirmedBytes);
+  },
+});
+
+const results = await task.result;
+```
+
+The same call handles local handler targets, S3, and R2. See
+[`@filepack/client`](./packages/client/README.md) for pause, cancellation, and
+multipart reload recovery.

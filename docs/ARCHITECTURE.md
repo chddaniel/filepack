@@ -5,7 +5,8 @@
 > record stores. M3 implements local, S3, and R2 object storage through D-028.
 > M4 implements the Web handler through D-029. D-030 moves Chatpack
 > integration out of Filepack. M5A implements the D-031 server-side multipart
-> resumability foundation and D-032 conditional conflict settlement.
+> resumability foundation and D-032 conditional conflict settlement. M5B
+> implements the D-034 headless browser client.
 
 ## Vision
 
@@ -19,7 +20,7 @@ application and the storage provider it already uses.
 
 ## Approved v0 product boundary
 
-D-001, as amended by D-030 through D-032, approves a minimal secure file lifecycle:
+D-001, as amended by D-030 through D-034, approves a minimal secure file lifecycle:
 single-request and provider-native multipart uploads, stable private file
 records, metadata retrieval, owner-scoped paginated listing, authorized
 download targets, idempotent deletion, and expiring upload attempts.
@@ -108,7 +109,14 @@ temporary handler targets with the same public client flow. The client is a
 separate browser-only headless package. It owns typed uploads through type-only
 router inference, progress, pause, part-boundary resume, `AbortSignal`
 cancellation, safe retry, bounded file and part concurrency, and per-file
-results. UI packages are optional and future work.
+results. The part bound is task-global across simultaneous multipart files. UI
+packages are optional and future work.
+
+It reports browser-observed transferred bytes separately from durably confirmed
+bytes. Pause keeps attempts active. Cancel reports an aborted result only after
+server confirmation and interrupts ordinary control work before it sends the
+separate abort request. Reload recovery requires the original file again and
+is available only for multipart attempts.
 
 ### ObjectStorage
 

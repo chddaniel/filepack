@@ -1,6 +1,6 @@
 # Filepack API design
 
-> Status: server TypeScript contract implemented through D-032 M5A. Exact
+> Status: server and browser TypeScript contracts implemented through D-034 M5B. Exact
 > declarations live in `API_REFERENCE.md`.
 
 ## Router declaration
@@ -63,7 +63,9 @@ owner-scoped and has no broadening hook in v0.
 - Record and storage operations: exact declarations in `API_REFERENCE.md`
 - Errors: exact codes and class declaration in `ERRORS.md`
 
-Browser-client factory and operation names remain deferred to M5B.
+Browser client names and task behavior are fixed by D-034: factory
+`createFilepackClient`, operations `upload` and `resumeUpload`, and task
+controls `pause`, `resume`, `cancel`, and `result`.
 
 ## Handler boundary
 
@@ -117,3 +119,9 @@ uses `fetch` for plan/complete/abort and XHR for target PUT progress. It accepts
 `AbortSignal`, reports per-file progress/results, bounds concurrent transfers,
 and retries completion safely. It never imports storage credentials, Node APIs,
 or UI/framework packages.
+
+Progress separates browser-observed `transferredBytes` from durable
+`confirmedBytes`. Pause stops XHR without terminating an attempt. Cancellation
+reports `aborted` only after server confirmation. `resumeUpload` accepts an
+attempt ID and the original file again, validates size and MIME type, and
+continues only active multipart attempts from recorded parts.

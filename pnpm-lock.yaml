@@ -145,6 +145,40 @@ importers:
         specifier: ^3.2.7
         version: 3.2.7(@types/node@22.15.3)(lightningcss@1.33.0)
 
+  packages/client:
+    dependencies:
+      '@filepack/core':
+        specifier: workspace:*
+        version: link:../core
+    devDependencies:
+      '@filepack/adapter-memory':
+        specifier: workspace:*
+        version: link:../adapter-memory
+      '@filepack/eslint-config':
+        specifier: workspace:*
+        version: link:../eslint-config
+      '@filepack/storage-local':
+        specifier: workspace:*
+        version: link:../storage-local
+      '@filepack/typescript-config':
+        specifier: workspace:*
+        version: link:../typescript-config
+      '@standard-schema/spec':
+        specifier: ^1.1.0
+        version: 1.1.0
+      '@types/node':
+        specifier: ^20.0.0
+        version: 20.19.43
+      eslint:
+        specifier: ^9.39.1
+        version: 9.39.1
+      typescript:
+        specifier: 5.9.2
+        version: 5.9.2
+      vitest:
+        specifier: ^3.2.7
+        version: 3.2.7(@types/node@20.19.43)(lightningcss@1.33.0)
+
   packages/core:
     dependencies:
       '@standard-schema/spec':
