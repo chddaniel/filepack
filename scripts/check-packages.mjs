@@ -11,15 +11,10 @@ import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import ts from "typescript";
 
+import { packPublicPackage } from "./package-tarball.mjs";
+import { publicPackages } from "./public-packages.mjs";
+
 const root = resolve(import.meta.dirname, "..");
-const packages = [
-  "packages/core",
-  "packages/client",
-  "packages/adapter-memory",
-  "packages/adapter-drizzle",
-  "packages/storage-local",
-  "packages/storage-s3",
-];
 const packageMetadataEntries = [
   "package/package.json",
   "package/README.md",
@@ -30,25 +25,11 @@ const temporaryDirectory = mkdtempSync(join(tmpdir(), "filepack-release-"));
 
 try {
   const tarballs = [];
-  for (const packageDirectory of packages) {
+  for (const { directory: packageDirectory } of publicPackages) {
     const absoluteDirectory = join(root, packageDirectory);
     run("pnpm", ["exec", "publint", absoluteDirectory], root);
 
-    const before = new Set(readdirSync(temporaryDirectory));
-    run(
-      "pnpm",
-      ["pack", "--pack-destination", temporaryDirectory],
-      absoluteDirectory,
-    );
-    const tarballName = readdirSync(temporaryDirectory).find(
-      (name) => !before.has(name) && name.endsWith(".tgz"),
-    );
-    if (tarballName === undefined) {
-      throw new Error(
-        `pnpm pack did not create a tarball for ${packageDirectory}.`,
-      );
-    }
-    const tarball = join(temporaryDirectory, tarballName);
+    const tarball = packPublicPackage(absoluteDirectory, temporaryDirectory);
     validateTarball(tarball, expectedPackageEntries(absoluteDirectory));
     tarballs.push(tarball);
   }

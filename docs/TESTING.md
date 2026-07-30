@@ -99,5 +99,7 @@ App Router development server, uploads through the Filepack route handler, and
 asserts completion returns a stable file ID. Ordinary unit tests do not install
 or require a browser.
 
-Package release evidence runs through `pnpm package:check`. It validates the six
-tarballs and installs them in a temporary external consumer. See `RELEASE.md`.
+Package release evidence runs through `pnpm release:dry-run`. It tests the
+publish-script safety rules, validates all six tarballs, and installs them in a
+temporary external consumer. The tag workflow adds exact-commit AWS proof
+before any npm write. See `RELEASE.md`.

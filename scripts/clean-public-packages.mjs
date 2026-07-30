@@ -1,21 +1,15 @@
 import { rmSync } from "node:fs";
 import { resolve } from "node:path";
 
-const root = resolve(import.meta.dirname, "..");
-const packageDirectories = [
-  "packages/core",
-  "packages/client",
-  "packages/adapter-memory",
-  "packages/adapter-drizzle",
-  "packages/storage-local",
-  "packages/storage-s3",
-];
+import { publicPackages } from "./public-packages.mjs";
 
-for (const packageDirectory of packageDirectories) {
+const root = resolve(import.meta.dirname, "..");
+
+for (const { directory: packageDirectory } of publicPackages) {
   rmSync(resolve(root, packageDirectory, "dist"), {
     recursive: true,
     force: true,
   });
 }
 
-console.log(`Cleaned ${packageDirectories.length} public package outputs.`);
+console.log(`Cleaned ${publicPackages.length} public package outputs.`);
