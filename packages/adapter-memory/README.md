@@ -17,3 +17,5 @@ atomic, ordered, and same-ETag idempotent.
 This is also the reference implementation for adapter authors. Implement the
 small `FileRecordStore` interface from `@filepack/core`, then run the shared
 `fileRecordStoreContract` cases from `@filepack/core/testing`.
+See the repository [adapter authoring guide](../../docs/ADAPTER_AUTHORING.md)
+before implementing a persistent adapter.

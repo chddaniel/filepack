@@ -4,6 +4,7 @@
 > object-storage adapters, Web handler, and browser client are implemented through D-034 M5B.
 > D-030 moves Chatpack integration out of Filepack. M5A implements the D-031
 > server-side multipart resumability foundation. D-034 fixes the browser client.
+> D-035 separates repository release preparation from external certification.
 
 ## Goal
 

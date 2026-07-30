@@ -186,6 +186,18 @@ Then run:
 pnpm --filter @filepack/storage-s3 test:integration
 ```
 
+For real-browser CORS evidence, install Chromium and enable the separate suite:
+
+```sh
+pnpm --filter @filepack/storage-s3 exec playwright install --with-deps chromium
+FILEPACK_S3_BROWSER_INTEGRATION=1 \
+  pnpm --filter @filepack/storage-s3 test:browser
+```
+
+The suite creates and removes only `filepack-browser-integration`. It configures
+that temporary MinIO bucket for the test page origin, uploads through Chromium,
+and verifies multipart `ETag` exposure. Do not point it at a shared bucket.
+
 The integration suite creates and removes only its `filepack-integration`
 bucket. Point it only at an isolated test service or account.
 
@@ -209,6 +221,7 @@ FILEPACK_R2_SECRET_ACCESS_KEY=...
 Run `pnpm --filter @filepack/storage-s3 test`. On 2026-07-30, the MinIO suite
 passed all eight integration cases and the credentialed R2 proof passed. The
 AWS proof could not exercise provider behavior because no accessible bucket
-was available. ADR 0033 moves AWS proof to the M7 release gate. Do not weaken
+was available. ADR 0035 keeps AWS proof in the M7B external certification gate.
+Do not weaken
 the publication condition to make a provider test pass. The fast HTTP fixture
 proves the ADR 0032 control flow; it is not credentialed provider proof.

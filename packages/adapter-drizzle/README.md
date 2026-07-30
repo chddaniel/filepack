@@ -20,3 +20,6 @@ Existing M2 installations can apply the additive `d028MigrationSql` instead.
 It adds cleanup deadlines and durable marker state.
 Installations already on D-028 can apply `d031MigrationSql`. It adds multipart
 attempt fields, durable part receipts, and cleanup session IDs.
+
+See the repository [migration guide](../../docs/MIGRATIONS.md) for the upgrade
+and deployment sequence. The host owns backups, migration history, and rollback.

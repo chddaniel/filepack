@@ -39,15 +39,17 @@ pnpm build
 
 ## Commands
 
-| Command             | Purpose                  |
-| ------------------- | ------------------------ |
-| `pnpm dev`          | Run development apps     |
-| `pnpm build`        | Build all workspaces     |
-| `pnpm test`         | Run all tests            |
-| `pnpm typecheck`    | Typecheck all workspaces |
-| `pnpm lint`         | Lint all workspaces      |
-| `pnpm format`       | Format with Prettier     |
-| `pnpm format:check` | Check formatting         |
+| Command                | Purpose                                         |
+| ---------------------- | ----------------------------------------------- |
+| `pnpm dev`             | Run development apps                            |
+| `pnpm build`           | Build all workspaces                            |
+| `pnpm test`            | Run all tests                                   |
+| `pnpm typecheck`       | Typecheck all workspaces                        |
+| `pnpm lint`            | Lint all workspaces                             |
+| `pnpm format`          | Format with Prettier                            |
+| `pnpm format:check`    | Check formatting                                |
+| `pnpm package:check`   | Validate packed public packages                 |
+| `pnpm release:dry-run` | Build and validate artifacts without publishing |
 
 Run one package:
 
@@ -61,6 +63,8 @@ and GET callbacks and reject non-success HTTP responses; handler fixtures
 redeem capabilities through the adapter.
 
 ## Writing an adapter
+
+Start with the focused [adapter authoring guide](./docs/ADAPTER_AUTHORING.md).
 
 Implement the smallest core contract your package owns: `FileRecordStore` for
 record persistence or `ObjectStorage` for object bytes. Keep provider code out
@@ -113,7 +117,10 @@ Non-obvious decisions should get a short ADR under `docs/decisions/`.
 ## Continuous integration
 
 Every push to `main` and every pull request runs the full build, typecheck,
-lint, formatting check, and test suite on Node.js 20 and 22.
+lint, formatting check, test suite, and packed-package validation on Node.js 20
+and 22. MinIO jobs provide real signed-transfer and browser CORS evidence.
+
+AI-assisted work must also follow the [AI contributor guide](./docs/AI_CONTRIBUTORS.md).
 
 ## Pull requests
 

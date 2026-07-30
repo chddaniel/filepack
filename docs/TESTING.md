@@ -2,7 +2,8 @@
 
 > Status: approved in D-015. M1 runner-neutral suites, M2 record-adapter
 > coverage, M3 storage coverage, M4 handler coverage, M5A multipart server
-> coverage, and M5B browser coverage are implemented through D-034.
+> coverage, and M5B browser coverage are implemented through D-034. M7A adds
+> real-browser MinIO CORS, maintenance, and packed-consumer release evidence.
 
 Every critical invariant needs fresh evidence:
 
@@ -82,4 +83,14 @@ race tests. Type tests prove route-name and route-input inference. A build test
 proves emitted JavaScript has no runtime `@filepack/core` import. One integration
 test runs the same public client call through a real core handler with memory
 records and local storage, then through a direct S3-compatible target shape.
-Real browser CORS smoke remains part of M7 release evidence.
+The separately gated MinIO browser suite launches Chromium from a different
+origin, sends real signed single and multipart PUTs, and verifies JavaScript can
+read the multipart `ETag`. Run it with the MinIO environment from
+`OBJECT_STORAGE.md`, `FILEPACK_S3_BROWSER_INTEGRATION=1`, and:
+
+```sh
+pnpm --filter @filepack/storage-s3 test:browser
+```
+
+Package release evidence runs through `pnpm package:check`. It validates the six
+tarballs and installs them in a temporary external consumer. See `RELEASE.md`.

@@ -13,12 +13,16 @@ Project documents:
 - [API reference](./docs/API_REFERENCE.md)
 - [Object storage setup](./docs/OBJECT_STORAGE.md)
 - [Record stores and schema](./docs/RECORD_STORES.md)
+- [Operations](./docs/OPERATIONS.md)
+- [Migrations](./docs/MIGRATIONS.md)
+- [Adapter authoring](./docs/ADAPTER_AUTHORING.md)
+- [Release process](./docs/RELEASE.md)
 - [Errors and recovery](./docs/ERRORS.md)
 - [Contributing](./CONTRIBUTING.md)
 
 ## Workspace
 
-Official Turborepo scaffold with pnpm workspaces:
+pnpm workspace managed with Turborepo:
 
 - `apps/docs` — documentation site
 - `apps/web` — playground application
@@ -30,7 +34,6 @@ Official Turborepo scaffold with pnpm workspaces:
 - `packages/storage-s3` — AWS S3 and Cloudflare R2 object storage
 - `packages/eslint-config` — shared ESLint configuration
 - `packages/typescript-config` — shared TypeScript configuration
-- `packages/ui` — optional UI workspace; upload core stays headless
 
 ## Commands
 
@@ -41,6 +44,8 @@ pnpm lint
 pnpm typecheck
 pnpm format:check
 pnpm test
+pnpm package:check
+pnpm release:dry-run
 ```
 
 Run one workspace:
@@ -55,10 +60,10 @@ pnpm --filter filepack-docs dev
 ```text
 @filepack/core                 # lifecycle, Web handler, multipart server foundation
 @filepack/client               # typed browser upload, progress, pause, and resume
-@filepack/storage-s3           # implemented in M3
-@filepack/storage-local        # implemented in M3
-@filepack/adapter-memory       # implemented in M2
-@filepack/adapter-drizzle      # implemented in M2
+@filepack/storage-s3           # AWS S3 and Cloudflare R2
+@filepack/storage-local        # development-only local storage
+@filepack/adapter-memory       # development and test records
+@filepack/adapter-drizzle      # transactional PostgreSQL records
 ```
 
 Multipart is enabled when the configured storage adapter supports it. Defaults

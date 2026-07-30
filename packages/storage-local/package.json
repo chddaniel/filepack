@@ -3,6 +3,24 @@
   "version": "0.0.0",
   "description": "Local disk ObjectStorage adapter for Filepack development",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/chddaniel/filepack.git",
+    "directory": "packages/storage-local"
+  },
+  "homepage": "https://github.com/chddaniel/filepack#readme",
+  "bugs": {
+    "url": "https://github.com/chddaniel/filepack/issues"
+  },
+  "keywords": [
+    "file-upload",
+    "typescript",
+    "storage",
+    "local"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "sideEffects": false,
   "files": [

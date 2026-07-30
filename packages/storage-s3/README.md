@@ -50,3 +50,5 @@ or configure CORS. Presigned URLs are bearer capabilities and must not be
 logged or persisted. For EU or FedRAMP jurisdiction buckets, create an
 `S3Client` with Cloudflare's jurisdiction endpoint and pass it to `s3Adapter`.
 See the [object storage setup guide](../../docs/OBJECT_STORAGE.md).
+That guide includes the real-browser MinIO CORS proof and the pending AWS
+certification boundary.

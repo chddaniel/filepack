@@ -6,7 +6,8 @@
 > M4 implements the Web handler through D-029. D-030 moves Chatpack
 > integration out of Filepack. M5A implements the D-031 server-side multipart
 > resumability foundation and D-032 conditional conflict settlement. M5B
-> implements the D-034 headless browser client.
+> implements the D-034 headless browser client. D-035 separates the repository
+> release foundation from external AWS and npm certification.
 
 ## Vision
 
@@ -283,6 +284,10 @@ export maps and type declarations. CJS is deferred until adopter evidence
 requires it. Packages declare `sideEffects: false` only when true. Changesets
 owns independent package versions and changelogs; pnpm and Turborepo remain the
 workspace/build tools.
+
+The repository version workflow creates or updates a Changesets version pull
+request only. Publishing needs separate external certification and maintainer
+authorization.
 
 ## Rules
 

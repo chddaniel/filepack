@@ -45,6 +45,9 @@ jobs:
       - name: Test
         run: pnpm test
 
+      - name: Validate publishable packages
+        run: pnpm package:check
+
   postgres-records:
     name: PostgreSQL record concurrency
     runs-on: ubuntu-latest
@@ -148,3 +151,11 @@ jobs:
 
       - name: Test signed S3-compatible transfers
         run: pnpm --filter @filepack/storage-s3 test:integration
+
+      - name: Install Chromium
+        run: pnpm --filter @filepack/storage-s3 exec playwright install --with-deps chromium
+
+      - name: Test real-browser storage CORS
+        env:
+          FILEPACK_S3_BROWSER_INTEGRATION: "1"
+        run: pnpm --filter @filepack/storage-s3 test:browser

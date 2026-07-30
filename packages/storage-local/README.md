@@ -33,3 +33,7 @@ expiry before the create-only filesystem operation.
 Use one application process in local development. This adapter does not
 provide a persistent multi-process capability registry and is not intended for
 production storage.
+
+Hosts must schedule Filepack's expiry, cleanup, and reconciliation methods even
+in development flows that exercise lifecycle recovery. See the repository
+[operations guide](../../docs/OPERATIONS.md).

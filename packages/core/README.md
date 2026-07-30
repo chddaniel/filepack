@@ -26,4 +26,5 @@ See the repository
 for the approved direct lifecycle surface. Terminal attempts use trusted
 zero-byte object markers and durable settlement cleanup. M5A adds safe upload
 status, bounded part preparation and receipt recording, server-side multipart
-completion, and durable abort cleanup. Browser pause/resume remains M5B.
+completion, and durable abort cleanup. `@filepack/client` provides browser
+pause, cancellation, progress, and multipart reload recovery.
