@@ -2,9 +2,7 @@ import { createServer, type Server } from "node:http";
 import {
   CreateBucketCommand,
   DeleteBucketCommand,
-  DeleteBucketCorsCommand,
   DeleteObjectCommand,
-  PutBucketCorsCommand,
   S3Client,
 } from "@aws-sdk/client-s3";
 import { chromium, type Browser, type Page } from "@playwright/test";
@@ -26,6 +24,7 @@ interface BrowserPutResult {
 
 const enabled = process.env.FILEPACK_S3_BROWSER_INTEGRATION === "1";
 const describeBrowser = enabled ? describe.sequential : describe.skip;
+const browserOrigin = "http://127.0.0.1:4173";
 const bucket = "filepack-browser-integration";
 const singleKey = "objects/browser-single";
 const multipartKey = "objects/browser-multipart";
@@ -53,26 +52,10 @@ describeBrowser("real browser S3-compatible CORS", () => {
       response.writeHead(200, { "content-type": "text/html" });
       response.end("<!doctype html><title>Filepack browser CORS proof</title>");
     });
-    const origin = await listen(originServer);
-    await client.send(
-      new PutBucketCorsCommand({
-        Bucket: bucket,
-        CORSConfiguration: {
-          CORSRules: [
-            {
-              AllowedOrigins: [origin],
-              AllowedMethods: ["PUT"],
-              AllowedHeaders: ["Content-Type", "If-None-Match"],
-              ExposeHeaders: ["ETag"],
-              MaxAgeSeconds: 300,
-            },
-          ],
-        },
-      }),
-    );
+    await listen(originServer);
     browser = await chromium.launch({ headless: true });
     page = await browser.newPage();
-    await page.goto(origin);
+    await page.goto(browserOrigin);
   });
 
   afterAll(async () => {
@@ -84,7 +67,6 @@ describeBrowser("real browser S3-compatible CORS", () => {
           client.send(new DeleteObjectCommand({ Bucket: bucket, Key })),
         ),
       );
-      await client.send(new DeleteBucketCorsCommand({ Bucket: bucket }));
       await client.send(new DeleteBucketCommand({ Bucket: bucket }));
       client.destroy();
     }
@@ -176,17 +158,10 @@ async function browserPut(
   );
 }
 
-function listen(server: Server): Promise<string> {
+function listen(server: Server): Promise<void> {
   return new Promise((resolve, reject) => {
     server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const address = server.address();
-      if (address === null || typeof address === "string") {
-        reject(new Error("Browser origin server did not expose a TCP port."));
-        return;
-      }
-      resolve(`http://127.0.0.1:${address.port}`);
-    });
+    server.listen(4173, "127.0.0.1", resolve);
   });
 }
 

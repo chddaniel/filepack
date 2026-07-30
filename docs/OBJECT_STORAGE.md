@@ -194,9 +194,24 @@ FILEPACK_S3_BROWSER_INTEGRATION=1 \
   pnpm --filter @filepack/storage-s3 test:browser
 ```
 
-The suite creates and removes only `filepack-browser-integration`. It configures
-that temporary MinIO bucket for the test page origin, uploads through Chromium,
-and verifies multipart `ETag` exposure. Do not point it at a shared bucket.
+Community MinIO does not support the S3 per-bucket CORS configuration calls.
+Start an isolated MinIO container with this exact test origin instead:
+
+```sh
+docker run --detach --name filepack-minio \
+  --publish 9000:9000 \
+  --env MINIO_ROOT_USER="$FILEPACK_S3_ACCESS_KEY_ID" \
+  --env MINIO_ROOT_PASSWORD="$FILEPACK_S3_SECRET_ACCESS_KEY" \
+  --env MINIO_API_CORS_ALLOW_ORIGIN="http://127.0.0.1:4173" \
+  minio/minio:RELEASE.2025-09-07T16-13-09Z server /data
+```
+
+The browser suite serves its page at fixed origin
+`http://127.0.0.1:4173`, creates and removes only
+`filepack-browser-integration`, uploads through Chromium, and verifies
+JavaScript-readable multipart `ETag`. It does not call `PutBucketCors` or
+`DeleteBucketCors`. Do not point it at a shared service. Do not replace the
+exact origin with `*` for private application data.
 
 The integration suite creates and removes only its `filepack-integration`
 bucket. Point it only at an isolated test service or account.

@@ -24,6 +24,12 @@ Both factories expose provider-native multipart creation, signed part targets,
 server-side conditional completion, and idempotent abort. Bucket CORS must
 expose the `ETag` response header for part PUTs.
 
+Community MinIO browser tests use an isolated server configured with
+`MINIO_API_CORS_ALLOW_ORIGIN=http://127.0.0.1:4173`. They do not use unsupported
+per-bucket CORS APIs. Production AWS S3 and R2 buckets still use explicit
+bucket CORS rules for trusted application origins. Never use a wildcard origin
+for private application data.
+
 A final `409 ConditionalRequestConflict` fails the upload attempt and requires
 a new plan. On `412 PreconditionFailed`, the adapter preserves the existing
 object and aborts the losing multipart session before core inspection. Abort

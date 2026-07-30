@@ -83,14 +83,21 @@ race tests. Type tests prove route-name and route-input inference. A build test
 proves emitted JavaScript has no runtime `@filepack/core` import. One integration
 test runs the same public client call through a real core handler with memory
 records and local storage, then through a direct S3-compatible target shape.
-The separately gated MinIO browser suite launches Chromium from a different
-origin, sends real signed single and multipart PUTs, and verifies JavaScript can
-read the multipart `ETag`. Run it with the MinIO environment from
-`OBJECT_STORAGE.md`, `FILEPACK_S3_BROWSER_INTEGRATION=1`, and:
+The separately gated MinIO browser suite launches Chromium from fixed origin
+`http://127.0.0.1:4173`, sends real signed single and multipart PUTs, and
+verifies JavaScript can read the multipart `ETag`. Community MinIO uses the
+isolated container's exact `MINIO_API_CORS_ALLOW_ORIGIN` setting; the suite does
+not use unsupported per-bucket CORS calls. Run it with the MinIO environment
+from `OBJECT_STORAGE.md`, `FILEPACK_S3_BROWSER_INTEGRATION=1`, and:
 
 ```sh
 pnpm --filter @filepack/storage-s3 test:browser
 ```
+
+The private Next.js playground has a separate Playwright gate. It starts a real
+App Router development server, uploads through the Filepack route handler, and
+asserts completion returns a stable file ID. Ordinary unit tests do not install
+or require a browser.
 
 Package release evidence runs through `pnpm package:check`. It validates the six
 tarballs and installs them in a temporary external consumer. See `RELEASE.md`.

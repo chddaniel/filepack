@@ -136,6 +136,7 @@ jobs:
             --publish 9000:9000 \
             --env MINIO_ROOT_USER="$FILEPACK_S3_ACCESS_KEY_ID" \
             --env MINIO_ROOT_PASSWORD="$FILEPACK_S3_SECRET_ACCESS_KEY" \
+            --env MINIO_API_CORS_ALLOW_ORIGIN="http://127.0.0.1:4173" \
             minio/minio:RELEASE.2025-09-07T16-13-09Z server /data
           for attempt in {1..30}; do
             if curl --fail --silent http://127.0.0.1:9000/minio/health/live; then
@@ -159,3 +160,28 @@ jobs:
         env:
           FILEPACK_S3_BROWSER_INTEGRATION: "1"
         run: pnpm --filter @filepack/storage-s3 test:browser
+
+  playground-browser:
+    name: Next.js playground browser
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build playground dependencies
+        run: pnpm --filter filepack-playground... build
+
+      - name: Install Chromium
+        run: pnpm --filter filepack-playground exec playwright install --with-deps chromium
+
+      - name: Test Next.js upload flow
+        run: pnpm --filter filepack-playground test:e2e
