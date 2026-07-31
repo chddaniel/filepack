@@ -1,0 +1,62 @@
+{
+  "name": "@filepack/adapter-drizzle",
+  "version": "0.0.0",
+  "description": "Transactional Drizzle PostgreSQL adapter for Filepack",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/chddaniel/filepack.git",
+    "directory": "packages/adapter-drizzle"
+  },
+  "homepage": "https://github.com/chddaniel/filepack#readme",
+  "bugs": {
+    "url": "https://github.com/chddaniel/filepack/issues"
+  },
+  "keywords": [
+    "file-upload",
+    "typescript",
+    "drizzle",
+    "postgresql"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "check-types": "tsc -p tsconfig.json --noEmit",
+    "lint": "eslint . --max-warnings 0",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@filepack/core": "workspace:*"
+  },
+  "peerDependencies": {
+    "drizzle-orm": ">=0.44.0 <1"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "^0.5.4",
+    "@filepack/eslint-config": "workspace:*",
+    "@filepack/typescript-config": "workspace:*",
+    "drizzle-orm": "^0.45.2",
+    "eslint": "^9.39.1",
+    "postgres": "^3.4.9",
+    "typescript": "5.9.2",
+    "vitest": "^3.2.7"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

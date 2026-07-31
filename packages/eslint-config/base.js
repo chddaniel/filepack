@@ -4,11 +4,7 @@ import turboPlugin from "eslint-plugin-turbo";
 import tseslint from "typescript-eslint";
 import onlyWarn from "eslint-plugin-only-warn";
 
-/**
- * A shared ESLint configuration for the repository.
- *
- * @type {import("eslint").Linter.Config[]}
- * */
+/** Shared ESLint configuration for the repository. */
 export const config = [
   js.configs.recommended,
   eslintConfigPrettier,
@@ -19,6 +15,14 @@ export const config = [
     },
     rules: {
       "turbo/no-undeclared-env-vars": "warn",
+      "no-restricted-syntax": [
+        "error",
+        {
+          selector: "TSImportType",
+          message:
+            "Inline import types are not allowed. Add a type import at the top of the file.",
+        },
+      ],
     },
   },
   {

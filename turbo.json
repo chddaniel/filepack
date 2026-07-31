@@ -1,11 +1,12 @@
 {
   "$schema": "https://turborepo.dev/schema.json",
+  "globalEnv": ["NODE_ENV"],
   "ui": "tui",
   "tasks": {
     "build": {
       "dependsOn": ["^build"],
       "inputs": ["$TURBO_DEFAULT$", ".env*"],
-      "outputs": [".next/**", "!.next/cache/**", "!.next/dev/**"]
+      "outputs": [".next/**", "!.next/cache/**", "!.next/dev/**", "dist/**"]
     },
     "lint": {
       "dependsOn": ["^lint"]
@@ -15,6 +16,25 @@
     },
     "test": {
       "dependsOn": ["^build"],
+      "env": [
+        "FILEPACK_POSTGRES_URL",
+        "FILEPACK_S3_ACCESS_KEY_ID",
+        "FILEPACK_S3_ENDPOINT",
+        "FILEPACK_S3_BROWSER_INTEGRATION",
+        "FILEPACK_S3_INTEGRATION",
+        "FILEPACK_S3_REGION",
+        "FILEPACK_S3_SECRET_ACCESS_KEY",
+        "FILEPACK_AWS_INTEGRATION",
+        "FILEPACK_AWS_BUCKET",
+        "FILEPACK_AWS_REGION",
+        "FILEPACK_AWS_ACCESS_KEY_ID",
+        "FILEPACK_AWS_SECRET_ACCESS_KEY",
+        "FILEPACK_R2_INTEGRATION",
+        "FILEPACK_R2_BUCKET",
+        "FILEPACK_R2_ACCOUNT_ID",
+        "FILEPACK_R2_ACCESS_KEY_ID",
+        "FILEPACK_R2_SECRET_ACCESS_KEY"
+      ],
       "outputs": []
     },
     "dev": {

@@ -5,20 +5,27 @@
   "private": true,
   "scripts": {
     "dev": "next dev --port 3000",
+    "dev:e2e": "next dev --hostname 127.0.0.1 --port 3100",
     "build": "next build",
     "start": "next start",
     "lint": "eslint --max-warnings 0",
-    "check-types": "next typegen && tsc --noEmit"
+    "check-types": "next typegen && tsc --noEmit",
+    "test:e2e": "playwright test"
   },
   "dependencies": {
-    "@filepack/ui": "workspace:*",
+    "@filepack/adapter-memory": "workspace:*",
+    "@filepack/client": "workspace:*",
+    "@filepack/core": "workspace:*",
+    "@filepack/storage-local": "workspace:*",
     "next": "16.2.0",
     "react": "^19.2.0",
-    "react-dom": "^19.2.0"
+    "react-dom": "^19.2.0",
+    "server-only": "0.0.1"
   },
   "devDependencies": {
     "@filepack/eslint-config": "workspace:*",
     "@filepack/typescript-config": "workspace:*",
+    "@playwright/test": "1.56.1",
     "@types/node": "^22.15.3",
     "@types/react": "19.2.2",
     "@types/react-dom": "19.2.2",

@@ -1,0 +1,58 @@
+{
+  "name": "@filepack/core",
+  "version": "0.0.0",
+  "description": "Framework-neutral Filepack lifecycle and adapter contracts",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/chddaniel/filepack.git",
+    "directory": "packages/core"
+  },
+  "homepage": "https://github.com/chddaniel/filepack#readme",
+  "bugs": {
+    "url": "https://github.com/chddaniel/filepack/issues"
+  },
+  "keywords": [
+    "file-upload",
+    "typescript",
+    "web",
+    "storage"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "files": [
+    "dist"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./testing": {
+      "types": "./dist/testing/index.d.ts",
+      "import": "./dist/testing/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "check-types": "tsc -p tsconfig.json --noEmit",
+    "lint": "eslint . --max-warnings 0",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@standard-schema/spec": "^1.1.0"
+  },
+  "devDependencies": {
+    "@filepack/eslint-config": "workspace:*",
+    "@filepack/typescript-config": "workspace:*",
+    "eslint": "^9.39.1",
+    "typescript": "5.9.2",
+    "vitest": "^3.2.7"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

@@ -1,0 +1,62 @@
+{
+  "name": "@filepack/storage-s3",
+  "version": "0.0.0",
+  "description": "S3-compatible ObjectStorage adapter for Filepack",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/chddaniel/filepack.git",
+    "directory": "packages/storage-s3"
+  },
+  "homepage": "https://github.com/chddaniel/filepack#readme",
+  "bugs": {
+    "url": "https://github.com/chddaniel/filepack/issues"
+  },
+  "keywords": [
+    "file-upload",
+    "typescript",
+    "s3",
+    "cloudflare-r2"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "check-types": "tsc -p tsconfig.json --noEmit",
+    "lint": "eslint . --max-warnings 0",
+    "test": "vitest run",
+    "test:integration": "vitest run test/minio.integration.test.ts",
+    "test:browser": "vitest run test/browser-cors.integration.test.ts"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "3.1097.0",
+    "@aws-sdk/s3-request-presigner": "3.1097.0",
+    "@filepack/core": "workspace:*"
+  },
+  "devDependencies": {
+    "@filepack/eslint-config": "workspace:*",
+    "@filepack/typescript-config": "workspace:*",
+    "@playwright/test": "1.56.1",
+    "@types/node": "^20.0.0",
+    "eslint": "^9.39.1",
+    "typescript": "5.9.2",
+    "vitest": "^3.2.7"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

@@ -1,0 +1,79 @@
+name: Publish packages
+
+on:
+  push:
+    tags:
+      - "release-*"
+
+concurrency:
+  group: npm-publish
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    name: Verify and publish
+    if: github.repository == 'chddaniel/filepack'
+    environment: npm
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify tagged main commit
+        run: |
+          git fetch --no-tags origin main
+          tagged_commit="$(git rev-list -n 1 "refs/tags/$GITHUB_REF_NAME")"
+          test "$tagged_commit" = "$(git rev-parse HEAD)"
+          git merge-base --is-ancestor "$tagged_commit" origin/main
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+
+      - name: Install trusted-publishing npm CLI
+        run: npm install --global npm@11.15.0 --ignore-scripts
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build
+        run: pnpm build
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: Format check
+        run: pnpm format:check
+
+      - name: Test
+        run: pnpm test
+
+      - name: Validate release tarballs
+        run: pnpm release:dry-run
+
+      - name: Prove AWS conditional multipart behavior
+        env:
+          FILEPACK_AWS_ACCESS_KEY_ID: ${{ secrets.FILEPACK_AWS_ACCESS_KEY_ID }}
+          FILEPACK_AWS_BUCKET: ${{ secrets.FILEPACK_AWS_BUCKET }}
+          FILEPACK_AWS_INTEGRATION: "1"
+          FILEPACK_AWS_REGION: ${{ secrets.FILEPACK_AWS_REGION }}
+          FILEPACK_AWS_SECRET_ACCESS_KEY: ${{ secrets.FILEPACK_AWS_SECRET_ACCESS_KEY }}
+        run: pnpm --filter @filepack/storage-s3 test
+
+      - name: Publish unpublished package versions
+        run: >-
+          pnpm run publish:packages -- --publish
+          --release-tag "$GITHUB_REF_NAME"

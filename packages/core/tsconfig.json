@@ -1,0 +1,9 @@
+{
+  "extends": "@filepack/typescript-config/base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "rootDir": "."
+  },
+  "include": ["src", "test"],
+  "exclude": ["dist", "node_modules"]
+}
