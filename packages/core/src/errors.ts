@@ -25,6 +25,7 @@ export type FilepackErrorCode =
   | "OBJECT_NOT_READY"
   | "OBJECT_MISMATCH"
   | "DOWNLOAD_UNAVAILABLE"
+  | "RANGE_NOT_SATISFIABLE"
   | "CLEANUP_LEASE_LOST"
   | "STORAGE_UNAVAILABLE"
   | "RECORD_STORE_UNAVAILABLE"
@@ -64,6 +65,7 @@ const messages: Readonly<Record<FilepackErrorCode, string>> = {
   OBJECT_NOT_READY: "The uploaded object is not ready yet.",
   OBJECT_MISMATCH: "The uploaded object does not match the upload plan.",
   DOWNLOAD_UNAVAILABLE: "The download is unavailable.",
+  RANGE_NOT_SATISFIABLE: "The requested byte range is not satisfiable.",
   CLEANUP_LEASE_LOST: "The cleanup lease is no longer active.",
   STORAGE_UNAVAILABLE: "Object storage is temporarily unavailable.",
   RECORD_STORE_UNAVAILABLE: "The file record store is temporarily unavailable.",

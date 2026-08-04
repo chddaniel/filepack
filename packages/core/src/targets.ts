@@ -1,6 +1,7 @@
 import type { IsoTimestamp, UploadAttemptId } from "./domain.js";
 import { FilepackError } from "./errors.js";
 import type {
+  DownloadDelivery,
   PreparedDownload,
   PreparedMultipartPart,
   PreparedUpload,
@@ -125,9 +126,17 @@ export function serializeUploadPartTarget(
 export function serializeDownloadTarget(
   prepared: PreparedDownload,
   basePath: string,
-): { readonly url: string; readonly expiresAt: IsoTimestamp } {
+): {
+  readonly url: string;
+  readonly expiresAt: IsoTimestamp;
+  readonly delivery: DownloadDelivery;
+} {
   if (prepared.kind === "direct") {
-    return { url: prepared.url, expiresAt: prepared.expiresAt };
+    return {
+      url: prepared.url,
+      expiresAt: prepared.expiresAt,
+      delivery: prepared.delivery,
+    };
   }
 
   if (prepared.capability.length === 0) {
@@ -137,14 +146,26 @@ export function serializeDownloadTarget(
   return {
     url: `${basePath}/downloads/v1.${encodeURIComponent(prepared.capability)}`,
     expiresAt: prepared.expiresAt,
+    delivery: prepared.delivery,
   };
 }
 
 /** Creates a download-only Content-Disposition value for an untrusted name. */
 export function createAttachmentDisposition(fileName: string): string {
+  return createDownloadDisposition(fileName, "attachment");
+}
+
+/** Creates a download-only Content-Disposition value for an untrusted name. */
+export function createDownloadDisposition(
+  fileName: string,
+  delivery: DownloadDelivery,
+): string {
+  if (delivery !== "attachment" && delivery !== "inline") {
+    throw new FilepackError("INVALID_REQUEST");
+  }
   const encoded = Array.from(
     new TextEncoder().encode(fileName),
     (byte) => `%${byte.toString(16).toUpperCase().padStart(2, "0")}`,
   ).join("");
-  return `attachment; filename="download"; filename*=UTF-8''${encoded}`;
+  return `${delivery}; filename="download"; filename*=UTF-8''${encoded}`;
 }

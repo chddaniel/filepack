@@ -198,6 +198,88 @@ describe("Filepack Web handler", () => {
     expect(fixture.authCalls()).toBe(6);
   });
 
+  it("serves configured inline media with byte ranges", async () => {
+    const records = new FakeFileRecordStore();
+    const storage = new FakeObjectStorage();
+    const api = createFilepack({
+      records,
+      storage,
+      inlineContentTypes: ["video/mp4"],
+      routes: {
+        media: route({
+          accepts: ["video/mp4"],
+          maxFileSize: 10,
+          maxFileCount: 1,
+        }),
+      },
+    });
+    const handler = api.handler({ auth: () => actor });
+    const created = await handler.POST(
+      jsonRequest("/api/filepack/uploads", "POST", {
+        route: "media",
+        files: [{ name: "clip.mp4", type: "video/mp4", size: 5 }],
+      }),
+    );
+    const body = (await json(created)) as {
+      readonly plans: readonly [
+        {
+          readonly attemptId: string;
+          readonly fileId: string;
+          readonly target: {
+            readonly url: string;
+            readonly headers: Readonly<Record<string, string>>;
+          };
+        },
+      ];
+    };
+    const plan = body.plans[0];
+    const uploaded = await handler.PUT(
+      request(plan.target.url, {
+        method: "PUT",
+        headers: { ...plan.target.headers, "content-type": "video/mp4" },
+        body: new Uint8Array([1, 2, 3, 4, 5]),
+      }),
+    );
+    expect(uploaded.status).toBe(204);
+    await handler.POST(
+      jsonRequest(`/api/filepack/uploads/${plan.attemptId}/complete`, "POST"),
+    );
+    const prepared = await handler.POST(
+      jsonRequest(`/api/filepack/files/${plan.fileId}/download`, "POST", {
+        delivery: "inline",
+      }),
+    );
+    const target = (await json(prepared)).url as string;
+    const ranged = await handler.GET(
+      request(target, {
+        method: "GET",
+        headers: { range: "bytes=1-3" },
+      }),
+    );
+
+    expect(prepared.status).toBe(200);
+    expect(ranged.status).toBe(206);
+    expect(ranged.headers.get("accept-ranges")).toBe("bytes");
+    expect(ranged.headers.get("content-disposition")).toBe(
+      'inline; filename="download"',
+    );
+    expect(ranged.headers.get("content-range")).toBe("bytes 1-3/5");
+    expect(ranged.headers.get("content-length")).toBe("3");
+    expect(new Uint8Array(await ranged.arrayBuffer())).toEqual(
+      new Uint8Array([2, 3, 4]),
+    );
+    const unsatisfiable = await handler.GET(
+      request(target, {
+        method: "GET",
+        headers: { range: "bytes=99-" },
+      }),
+    );
+    expect(unsatisfiable.status).toBe(416);
+    expect((await json(unsatisfiable)).error).toMatchObject({
+      code: "RANGE_NOT_SATISFIABLE",
+    });
+  });
+
   it("routes multipart recovery, part transfer, receipts, and completion", async () => {
     const records = new FakeFileRecordStore();
     const storage = new FakeObjectStorage();

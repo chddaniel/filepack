@@ -1,11 +1,11 @@
 {
   "name": "@filepack/core",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "Framework-neutral Filepack lifecycle and adapter contracts",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/chddaniel/filepack.git",
+    "url": "git+https://github.com/chddaniel/filepack.git",
     "directory": "packages/core"
   },
   "homepage": "https://github.com/chddaniel/filepack#readme",

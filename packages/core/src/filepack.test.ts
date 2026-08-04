@@ -27,6 +27,7 @@ function setup(
     >[0]["authorizeFile"];
     readonly basePath?: string;
     readonly cleanupSettlementSeconds?: number;
+    readonly inlineContentTypes?: readonly string[];
   } = {},
 ) {
   const storage = new FakeObjectStorage();
@@ -52,6 +53,9 @@ function setup(
     ...(input.cleanupSettlementSeconds === undefined
       ? {}
       : { cleanupSettlementSeconds: input.cleanupSettlementSeconds }),
+    ...(input.inlineContentTypes === undefined
+      ? {}
+      : { inlineContentTypes: input.inlineContentTypes }),
   });
   return { api, records, storage };
 }
@@ -318,6 +322,102 @@ describe("Filepack lifecycle", () => {
     await expect(
       api.completeUpload({ actor: owner, attemptId: plan.attemptId }),
     ).resolves.toMatchObject({ contentType: "image/png" });
+  });
+
+  it("keeps attachment default and permits configured safe inline media", async () => {
+    const storage = new FakeObjectStorage();
+    const records = new FakeFileRecordStore();
+    const api = createFilepack({
+      storage,
+      records,
+      inlineContentTypes: ["image/png"],
+      routes: {
+        images: route({
+          accepts: ["image/png"],
+          maxFileSize: 10,
+          maxFileCount: 1,
+        }),
+      },
+    });
+    const [plan] = await api.createUploadPlans({
+      actor: owner,
+      route: "images",
+      routeInput: undefined,
+      files: [{ name: "image.png", type: "image/png", size: 3 }],
+    });
+    if (plan === undefined || plan.target.kind !== "single") {
+      throw new Error("expected single image plan");
+    }
+    const capability = plan.target.headers[UPLOAD_CAPABILITY_HEADER];
+    if (capability === undefined) {
+      throw new Error("expected upload capability");
+    }
+    await storage.writeObject({
+      capability,
+      contentType: "image/png",
+      body: streamBytes(new Uint8Array([1, 2, 3])),
+    });
+    const file = await api.completeUpload({
+      actor: owner,
+      attemptId: plan.attemptId,
+    });
+
+    await expect(
+      api.prepareFileDownload({ actor: owner, fileId: file.id }),
+    ).resolves.toMatchObject({ delivery: "attachment" });
+    await expect(
+      api.prepareFileDownload({
+        actor: owner,
+        fileId: file.id,
+        delivery: "inline",
+      }),
+    ).resolves.toMatchObject({ delivery: "inline" });
+    expect(storage.preparedDownloads.at(-1)?.contentDisposition).toMatch(
+      /^inline;/,
+    );
+  });
+
+  it.each([
+    "image/svg+xml",
+    "text/html",
+    "application/pdf",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/x-msdownload",
+  ])("rejects unsafe inline MIME configuration: %s", async (contentType) => {
+    await expectFilepackError(
+      () =>
+        createFilepack({
+          storage: new FakeObjectStorage(),
+          records: new FakeFileRecordStore(),
+          inlineContentTypes: [contentType],
+          routes: {
+            files: route({
+              accepts: [contentType],
+              maxFileSize: 1,
+              maxFileCount: 1,
+            }),
+          },
+        }),
+      "INVALID_CONFIGURATION",
+    );
+  });
+
+  it("rejects inline delivery for unconfigured file types", async () => {
+    const fixture = setup();
+    const plan = await planAndWrite(fixture);
+    const file = await fixture.api.completeUpload({
+      actor: owner,
+      attemptId: plan.attemptId,
+    });
+
+    await expectFilepackError(
+      fixture.api.prepareFileDownload({
+        actor: owner,
+        fileId: file.id,
+        delivery: "inline",
+      }),
+      "FILE_TYPE_NOT_ALLOWED",
+    );
   });
 
   it("prevents wrong-owner completion and owner-default file access", async () => {

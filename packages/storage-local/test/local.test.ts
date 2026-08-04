@@ -481,6 +481,40 @@ describe("local storage security and recovery", () => {
     }
   });
 
+  it("serves inline media ranges from local handler capabilities", async () => {
+    const storage = localAdapter({ directory });
+    const upload = await storage.prepareUpload({
+      objectKey: "objects/media-range",
+      contentType: "video/mp4",
+      expiresAt: futureExpiry(),
+    });
+    if (upload.kind !== "handler") {
+      throw new Error("expected local upload capability");
+    }
+    await storage.writeObject({
+      capability: upload.capability,
+      contentType: "video/mp4",
+      body: streamBytes(new Uint8Array([1, 2, 3, 4, 5])),
+    });
+    const download = await storage.prepareDownload({
+      objectKey: "objects/media-range",
+      contentDisposition: 'inline; filename="clip.mp4"',
+      delivery: "inline",
+      expiresAt: futureExpiry(),
+    });
+    if (download.kind !== "handler") {
+      throw new Error("expected local download capability");
+    }
+    const opened = await storage.openDownload({
+      capability: download.capability,
+      range: { kind: "from", start: 1, end: 3 },
+    });
+    expect(opened?.delivery).toBe("inline");
+    expect(opened?.size).toBe(3);
+    expect(opened?.contentRange).toEqual({ start: 1, end: 3, total: 5 });
+    expect(await readStream(opened?.body)).toEqual(new Uint8Array([2, 3, 4]));
+  });
+
   it("removes only adapter-owned stale transfers during restart", async () => {
     const first = localAdapter({ directory });
     const capability = await prepareUpload(first, "objects/complete");

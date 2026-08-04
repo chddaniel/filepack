@@ -19,6 +19,7 @@ import {
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import {
   FilepackError,
+  type DownloadDelivery,
   type IsoTimestamp,
   type MultipartObjectStorage,
   type MultipartPartInput,
@@ -42,7 +43,7 @@ import {
   SIGNABLE_UPLOAD_HEADERS,
 } from "./signing.js";
 import {
-  validateAttachmentDisposition,
+  validateDownloadDisposition,
   validateBucket,
   validateCompletedParts,
   validateMultipartPartInput,
@@ -179,10 +180,11 @@ class S3Storage implements ObjectStorage {
   async prepareDownload(input: {
     readonly objectKey: ObjectKey;
     readonly contentDisposition: string;
+    readonly delivery?: DownloadDelivery;
     readonly expiresAt: IsoTimestamp;
   }): Promise<PreparedDownload> {
     validateObjectKey(input.objectKey);
-    validateAttachmentDisposition(input.contentDisposition);
+    validateDownloadDisposition(input.contentDisposition);
     const expiresIn = signedUrlTtl(input.expiresAt);
     try {
       const url = await getSignedUrl(
@@ -198,6 +200,7 @@ class S3Storage implements ObjectStorage {
         kind: "direct",
         url,
         method: "GET",
+        delivery: input.delivery ?? "attachment",
         expiresAt: input.expiresAt,
       };
     } catch (cause) {

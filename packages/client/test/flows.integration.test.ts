@@ -131,12 +131,15 @@ class DirectStorage implements ObjectStorage {
 
   async prepareDownload(input: {
     readonly objectKey: string;
+    readonly contentDisposition: string;
+    readonly delivery?: "attachment" | "inline";
     readonly expiresAt: string;
   }): Promise<PreparedDownload> {
     return {
       kind: "direct",
       url: `https://s3.test/${encodeURIComponent(input.objectKey)}`,
       method: "GET",
+      delivery: input.delivery ?? "attachment",
       expiresAt: input.expiresAt,
     };
   }

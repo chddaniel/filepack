@@ -55,7 +55,11 @@ export {
   type ObjectCleanupClaim,
   type ReadyFilePage,
 } from "./file-record-store.js";
+export { DEFAULT_INLINE_CONTENT_TYPES } from "./download-policy.js";
 export {
+  type DownloadContentRange,
+  type DownloadDelivery,
+  type DownloadRange,
   type DownloadBody,
   type InspectedObject,
   type ObjectStorage,

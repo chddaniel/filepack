@@ -57,7 +57,8 @@ the publication critical section. A seal or delete that occurred during the
 stream makes publication fail.
 
 S3-compatible upload signatures include `Content-Type` and
-`If-None-Match: *`. Direct download signatures include attachment disposition.
+`If-None-Match: *`. Direct download signatures include the selected safe
+disposition. Attachment remains default.
 Multipart completion includes a create-only final-publication condition. Core
 then inspects exact size and MIME before the record becomes ready.
 Provider secret keys and authorization headers never enter target data.
@@ -112,21 +113,22 @@ host code. It does not broaden owner-scoped listing in v0.
 ## File-content and download policy
 
 Filepack validates route policy and provider metadata; it does not inspect file
-bytes or establish that a declared MIME type is true. All v0 Filepack download
-targets are private and force attachment disposition. Filepack issues no public
-or inline target, so it cannot turn uninspected HTML, SVG, PDFs, or executables
-into active browser content.
+bytes or establish that a declared MIME type is true. All download targets are
+private. Attachment is default. Inline delivery requires an explicit request
+and an exact configured safe media MIME type. SVG, HTML, PDF, Office, and
+executable types remain attachment-only, so route approval alone cannot make
+them active browser content.
 
-Content sniffing, malware scanning, inline delivery, and a general policy
-engine are deferred future work. Hosts that need inline rendering in v0 own the
-authenticated delivery, sanitization, CSP, and scanning boundary themselves.
+Content sniffing, malware scanning, and a general policy engine remain deferred.
+Hosts that need inline rendering for types outside the safe media allowlist own
+the authenticated delivery, sanitization, CSP, and scanning boundary.
 
 ## v0 threat model
 
 | Risk                                   | v0 posture                                                                                                                |
 | -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
 | Disallowed declared type               | Prevent: route policy preflight plus signed content-type and completion metadata check                                    |
-| Spoofed MIME / hostile bytes           | Mitigate: no content-truth claim; private attachment-only delivery                                                        |
+| Spoofed MIME / hostile bytes           | Mitigate: no content-truth claim; private delivery and safe inline allowlist                                              |
 | Oversized direct PUT                   | Mitigate: preflight, provider metadata verification, deletion; host owns rate limits and quota                            |
 | Modified route metadata                | Prevent: server-side Standard Schema validation before authorization and persisted parsed JSON only                       |
 | Hostile or excessive route metadata    | Prevent: prototype-safe exact copy with depth, node-count, and UTF-8 encoded-size budgets                                 |

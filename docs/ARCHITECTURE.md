@@ -163,10 +163,11 @@ that could make an absent key ready later.
 
 ### Download delivery
 
-Filepack v0 produces temporary private download targets with attachment
-disposition. It never exposes public or inline delivery targets because it does
-not inspect or scan file contents. Applications may display file metadata and
-download actions; inline media delivery is future work.
+Filepack produces temporary private download targets with attachment
+disposition by default. Explicit inline targets are limited to configured safe
+media MIME types. Filepack does not inspect or scan file contents, and it never
+exposes public targets. Handler targets support one byte range for media
+seeking; direct S3/R2 targets remain provider-native.
 
 ### FileRecordStore
 

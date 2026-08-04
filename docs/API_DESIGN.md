@@ -98,6 +98,13 @@ must serialize them: upload uses
 prefix prevents URL dot-segment normalization and lets opaque adapter
 capabilities round-trip without a base64url restriction.
 
+Download preparation accepts optional `delivery: "attachment" | "inline"`
+and returns the selected mode with the target. Attachment is default. Inline
+is allowed only for exact safe media MIME types from the built-in list,
+optionally narrowed by `inlineContentTypes`. Handler download redemption
+accepts one byte range and returns response-range facts for `206`; direct
+S3/R2 targets remain provider-signed GETs.
+
 Completion first performs an owner-scoped semantic attempt lookup. An active
 attempt supplies the generated object key and expected facts needed for storage
 inspection. A completed attempt supplies the same ready record for idempotent

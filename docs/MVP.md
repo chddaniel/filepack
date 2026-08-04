@@ -50,7 +50,7 @@ single-request uploads and adds multipart transfer for large files.
 - React components or upload widgets
 - Image or video transformations
 - Virus-scanning integration or content inspection
-- Inline Filepack delivery or media preview targets
+- Media preview UI, thumbnails, transcoding, scanning, or variants
 - Cloudinary or Uploadcare feature parity
 - Remote URL imports
 - Billing or quotas
@@ -60,8 +60,8 @@ file record, then update the application's reference. Filepack v0 does not
 mutate an existing file into a replacement.
 
 Files are private by default. Filepack issues temporary, authorized download
-targets with attachment disposition; it does not promise public or inline
-delivery in v0.
+targets with attachment disposition. Explicit inline delivery is limited to
+configured safe media MIME types.
 
 ## Approved route API foundations
 

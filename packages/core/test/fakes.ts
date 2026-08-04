@@ -3,6 +3,8 @@ import type {
   AttemptForCompletion,
   DeletedFileRecord,
   DownloadBody,
+  DownloadRange,
+  DownloadDelivery,
   FileId,
   FileRecord,
   FileRecordStore,
@@ -41,6 +43,7 @@ interface UploadCapability {
 
 interface DownloadCapability {
   readonly objectKey: ObjectKey;
+  readonly delivery: DownloadDelivery;
   readonly expiresAt: IsoTimestamp;
 }
 
@@ -70,6 +73,7 @@ export class FakeObjectStorage implements ObjectStorage {
   readonly preparedDownloads: Array<{
     readonly objectKey: ObjectKey;
     readonly contentDisposition: string;
+    readonly delivery: DownloadDelivery;
   }> = [];
 
   uploadKind: "direct" | "handler" = "handler";
@@ -152,17 +156,20 @@ export class FakeObjectStorage implements ObjectStorage {
   async prepareDownload(input: {
     readonly objectKey: ObjectKey;
     readonly contentDisposition: string;
+    readonly delivery?: DownloadDelivery;
     readonly expiresAt: IsoTimestamp;
   }): Promise<PreparedDownload> {
     this.preparedDownloads.push({
       objectKey: input.objectKey,
       contentDisposition: input.contentDisposition,
+      delivery: input.delivery ?? "attachment",
     });
     if (this.downloadKind === "direct") {
       return {
         kind: "direct",
         url: `https://storage.test/download/${input.objectKey}`,
         method: "GET",
+        delivery: input.delivery ?? "attachment",
         expiresAt: input.expiresAt,
       };
     }
@@ -172,13 +179,20 @@ export class FakeObjectStorage implements ObjectStorage {
     this.nextDownloadCapability = undefined;
     this.downloads.set(capability, {
       objectKey: input.objectKey,
+      delivery: input.delivery ?? "attachment",
       expiresAt: input.expiresAt,
     });
-    return { kind: "handler", capability, expiresAt: input.expiresAt };
+    return {
+      kind: "handler",
+      capability,
+      delivery: input.delivery ?? "attachment",
+      expiresAt: input.expiresAt,
+    };
   }
 
   async openDownload(input: {
     readonly capability: string;
+    readonly range?: DownloadRange;
   }): Promise<DownloadBody | null> {
     const grant = this.downloads.get(input.capability);
     if (grant === undefined || Date.parse(grant.expiresAt) <= Date.now()) {
@@ -188,10 +202,13 @@ export class FakeObjectStorage implements ObjectStorage {
     if (object === undefined) {
       return null;
     }
+    const selected = selectRange(object.bytes.byteLength, input.range);
     return {
-      body: streamBytes(object.bytes),
-      size: object.bytes.byteLength,
+      body: streamBytes(object.bytes.slice(selected.start, selected.end + 1)),
+      size: selected.end - selected.start + 1,
       contentType: object.contentType,
+      delivery: grant.delivery,
+      contentRange: selected.contentRange,
     };
   }
 
@@ -399,6 +416,7 @@ export class FakeObjectStorage implements ObjectStorage {
           body: streamBytes(object.bytes),
           size: object.bytes.byteLength,
           contentType: object.contentType,
+          delivery: target.delivery,
         };
   }
 
@@ -931,6 +949,49 @@ function pageReadyFiles(
   return {
     files: page,
     ...(hasMore && last !== undefined ? { nextCursor: last.id } : {}),
+  };
+}
+
+function selectRange(
+  total: number,
+  range: DownloadRange | undefined,
+): {
+  readonly start: number;
+  readonly end: number;
+  readonly contentRange?: {
+    readonly start: number;
+    readonly end: number;
+    readonly total: number;
+  };
+} {
+  if (range === undefined) {
+    return { start: 0, end: total - 1 };
+  }
+  if (total === 0) {
+    throw new FilepackError("RANGE_NOT_SATISFIABLE");
+  }
+  if (range.kind === "suffix") {
+    if (range.length <= 0) {
+      throw new FilepackError("RANGE_NOT_SATISFIABLE");
+    }
+    const start = Math.max(total - range.length, 0);
+    return {
+      start,
+      end: total - 1,
+      contentRange: { start, end: total - 1, total },
+    };
+  }
+  if (range.start >= total) {
+    throw new FilepackError("RANGE_NOT_SATISFIABLE");
+  }
+  const end = Math.min(range.end ?? total - 1, total - 1);
+  if (end < range.start) {
+    throw new FilepackError("RANGE_NOT_SATISFIABLE");
+  }
+  return {
+    start: range.start,
+    end,
+    contentRange: { start: range.start, end, total },
   };
 }
 

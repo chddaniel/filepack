@@ -43,10 +43,15 @@ import {
   generateUploadAttemptId,
 } from "./ids.js";
 import type {
+  DownloadDelivery,
   MultipartObjectStorage,
   ObjectStorage,
   PreparedMultipartPart,
 } from "./object-storage.js";
+import {
+  normalizeInlineContentTypes,
+  resolveDownloadDelivery,
+} from "./download-policy.js";
 import {
   getRuntimeRoute,
   parseRouteInput,
@@ -56,7 +61,7 @@ import {
   validateRouter,
 } from "./routes.js";
 import {
-  createAttachmentDisposition,
+  createDownloadDisposition,
   normalizeBasePath,
   serializeDownloadTarget,
   serializeUploadTarget,
@@ -107,6 +112,8 @@ export interface FilepackConfig<TRouter extends FilepackRouter> {
   readonly uploadTargetTtlSeconds?: number;
   /** Download target lifetime in seconds. Defaults to 60. */
   readonly downloadTargetTtlSeconds?: number;
+  /** Exact safe media MIME types permitted when inline delivery is requested. */
+  readonly inlineContentTypes?: readonly string[];
   /** Marker settlement window after upload expiry. Defaults to 604800. */
   readonly cleanupSettlementSeconds?: number;
   /** Multipart policy, or `false` to keep every plan on single PUT. */
@@ -212,7 +219,12 @@ export interface FilepackApi<TRouter extends FilepackRouter> {
   prepareFileDownload(input: {
     readonly actor: FilepackActor;
     readonly fileId: FileId;
-  }): Promise<{ readonly url: string; readonly expiresAt: IsoTimestamp }>;
+    readonly delivery?: DownloadDelivery;
+  }): Promise<{
+    readonly url: string;
+    readonly expiresAt: IsoTimestamp;
+    readonly delivery: DownloadDelivery;
+  }>;
 
   /** Authorizes and tombstones a ready file idempotently. */
   deleteFile(input: {
@@ -259,6 +271,9 @@ export function createFilepack<const TRouter extends FilepackRouter>(
   );
   const downloadTtl = validatePositiveInteger(
     config.downloadTargetTtlSeconds ?? DEFAULT_DOWNLOAD_TTL_SECONDS,
+  );
+  const inlineContentTypes = normalizeInlineContentTypes(
+    config.inlineContentTypes,
   );
   const cleanupSettlement = validateNonNegativeInteger(
     config.cleanupSettlementSeconds ?? DEFAULT_CLEANUP_SETTLEMENT_SECONDS,
@@ -705,11 +720,17 @@ export function createFilepack<const TRouter extends FilepackRouter>(
         file,
         "download",
       );
+      const delivery = resolveDownloadDelivery(
+        input.delivery,
+        file.contentType,
+        inlineContentTypes,
+      );
       const expiresAt = addSeconds(nowIso(), downloadTtl);
       const prepared = await callStorage(() =>
         config.storage.prepareDownload({
           objectKey: file.objectKey,
-          contentDisposition: createAttachmentDisposition(file.name),
+          contentDisposition: createDownloadDisposition(file.name, delivery),
+          delivery,
           expiresAt,
         }),
       );
