@@ -47,8 +47,11 @@ export function validateObjectKey(objectKey: ObjectKey): void {
   }
 }
 
-export function validateAttachmentDisposition(value: string): void {
-  if (!/^attachment(?:;|$)/iu.test(value) || /[\r\n\0]/u.test(value)) {
+export function validateDownloadDisposition(value: string): void {
+  if (
+    !/^(?:attachment|inline)(?:;|$)/iu.test(value) ||
+    /[\r\n\0]/u.test(value)
+  ) {
     throw new FilepackError("INVALID_CONFIGURATION");
   }
 }

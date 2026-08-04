@@ -177,6 +177,7 @@ async function executeDownload(input: DirectDownloadTransferInput) {
     body: response.body,
     size: Number(response.headers.get("content-length")),
     contentType: response.headers.get("content-type"),
+    delivery: input.target.delivery,
   };
 }
 

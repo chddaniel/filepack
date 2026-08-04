@@ -30,8 +30,9 @@ round-trip as one versioned wire segment.
 The endpoint table and status mapping are normative in
 [`UPLOAD_PROTOCOL.md`](../UPLOAD_PROTOCOL.md) and
 [`ERRORS.md`](../ERRORS.md). JSON uses `no-store` and contains only stable safe
-errors. Handler downloads force attachment disposition, disable sniffing, and
-use private no-store caching. Maintenance methods are never routed over HTTP.
+errors. Handler downloads disable sniffing and use private no-store caching.
+Attachment is default; explicit inline delivery is limited to the configured
+safe media allowlist. Maintenance methods are never routed over HTTP.
 
 ## Consequences
 

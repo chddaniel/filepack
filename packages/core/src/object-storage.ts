@@ -1,4 +1,15 @@
 import type { IsoTimestamp, ObjectKey } from "./domain.js";
+import type {
+  DownloadContentRange,
+  DownloadDelivery,
+  DownloadRange,
+} from "./download-policy.js";
+
+export type {
+  DownloadContentRange,
+  DownloadDelivery,
+  DownloadRange,
+} from "./download-policy.js";
 
 /** Short-lived direct or same-origin target for creating one object. */
 export type PreparedUpload =
@@ -40,6 +51,8 @@ export type PreparedDownload =
       readonly url: string;
       /** Required download method. */
       readonly method: "GET";
+      /** Delivery mode encoded into the signed response disposition. */
+      readonly delivery: DownloadDelivery;
       /** Timestamp after which the signed target is invalid. */
       readonly expiresAt: IsoTimestamp;
     }
@@ -48,18 +61,24 @@ export type PreparedDownload =
       readonly kind: "handler";
       /** Opaque capability bound to the prepared object download. */
       readonly capability: string;
+      /** Delivery mode bound to the opaque capability. */
+      readonly delivery: DownloadDelivery;
       /** Timestamp after which the capability is invalid. */
       readonly expiresAt: IsoTimestamp;
     };
 
 /** Stream and verified metadata returned by handler download redemption. */
 export interface DownloadBody {
-  /** Web byte stream for the protected attachment. */
+  /** Web byte stream for the protected file or selected byte range. */
   readonly body: ReadableStream<Uint8Array>;
-  /** Object size in bytes. */
+  /** Response body size in bytes. */
   readonly size: number;
   /** Stored MIME type, or `null` when unavailable. */
   readonly contentType: string | null;
+  /** Delivery mode bound to the redeemed capability. */
+  readonly delivery: DownloadDelivery;
+  /** Present only when response contains a partial byte range. */
+  readonly contentRange?: DownloadContentRange;
 }
 
 /** Trusted multipart part geometry used when preparing a transfer target. */
@@ -166,16 +185,18 @@ export interface ObjectStorage {
     readonly objectKey: ObjectKey;
   }): Promise<InspectedObject | null>;
 
-  /** Prepares a short-lived attachment-only download. */
+  /** Prepares a short-lived private download with attachment default. */
   prepareDownload(input: {
     readonly objectKey: ObjectKey;
     readonly contentDisposition: string;
+    readonly delivery?: DownloadDelivery;
     readonly expiresAt: IsoTimestamp;
   }): Promise<PreparedDownload>;
 
   /** Redeems a same-origin download capability into a Web byte stream. */
   openDownload(input: {
     readonly capability: string;
+    readonly range?: DownloadRange;
   }): Promise<DownloadBody | null>;
 
   /** Replaces or creates an object with a trusted zero-byte terminal marker. */

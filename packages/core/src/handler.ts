@@ -13,7 +13,11 @@ import {
 } from "./errors.js";
 import type { FileRecordStore } from "./file-record-store.js";
 import type { FilepackApi, UploadPlan } from "./filepack.js";
-import type { ObjectStorage } from "./object-storage.js";
+import type {
+  DownloadDelivery,
+  DownloadRange,
+  ObjectStorage,
+} from "./object-storage.js";
 import type { FilepackRouter, RouteInput } from "./routes.js";
 import { normalizeBasePath, UPLOAD_CAPABILITY_HEADER } from "./targets.js";
 
@@ -50,6 +54,7 @@ const ERROR_STATUS: Readonly<Record<FilepackErrorCode, number>> = {
   OBJECT_NOT_READY: 409,
   OBJECT_MISMATCH: 422,
   DOWNLOAD_UNAVAILABLE: 404,
+  RANGE_NOT_SATISFIABLE: 416,
   CLEANUP_LEASE_LOST: 409,
   STORAGE_UNAVAILABLE: 503,
   RECORD_STORE_UNAVAILABLE: 503,
@@ -189,7 +194,7 @@ async function dispatchRequest<TRouter extends FilepackRouter>(
     );
   }
   if (matched.kind === "downloadContent") {
-    return getDownloadContent(context.storage, matched.capability);
+    return getDownloadContent(context.storage, request, matched.capability);
   }
 
   const actor = await authenticate(auth, request);
@@ -264,10 +269,11 @@ async function dispatchControlRoute<TRouter extends FilepackRouter>(
     case "file":
       return fileResponse(api, actor, matched.fileId, request.method);
     case "prepareDownload": {
-      requireEmptyJsonRequest(request);
+      const input = await parseDownloadRequest(request);
       const result = await api.prepareFileDownload({
         actor,
         fileId: matched.fileId,
+        delivery: input.delivery,
       });
       return jsonResponse(result, 200);
     }
@@ -424,11 +430,13 @@ async function getActiveAttempt(
 
 async function getDownloadContent(
   storage: ObjectStorage,
+  request: Request,
   capability: string,
 ): Promise<Response> {
+  const range = parseRange(request.headers.get("range"));
   let download;
   try {
-    download = await storage.openDownload({ capability });
+    download = await storage.openDownload({ capability, range });
   } catch (cause) {
     throw asStorageError(cause);
   }
@@ -438,16 +446,90 @@ async function getDownloadContent(
   if (!Number.isSafeInteger(download.size) || download.size < 0) {
     throw new FilepackError("STORAGE_UNAVAILABLE");
   }
+  if (download.delivery !== "attachment" && download.delivery !== "inline") {
+    throw new FilepackError("STORAGE_UNAVAILABLE");
+  }
+  const contentRange = download.contentRange;
+  if (
+    contentRange !== undefined &&
+    (!Number.isSafeInteger(contentRange.start) ||
+      !Number.isSafeInteger(contentRange.end) ||
+      !Number.isSafeInteger(contentRange.total) ||
+      contentRange.start < 0 ||
+      contentRange.end < contentRange.start ||
+      contentRange.end >= contentRange.total ||
+      contentRange.total < 0 ||
+      download.size !== contentRange.end - contentRange.start + 1)
+  ) {
+    throw new FilepackError("STORAGE_UNAVAILABLE");
+  }
   return new Response(download.body, {
-    status: 200,
+    status: contentRange === undefined ? 200 : 206,
     headers: {
+      "accept-ranges": "bytes",
       "cache-control": "private, no-store",
-      "content-disposition": 'attachment; filename="download"',
+      "content-disposition": `${download.delivery}; filename="download"`,
       "content-length": String(download.size),
       "content-type": safeDownloadContentType(download.contentType),
       "x-content-type-options": "nosniff",
+      ...(contentRange === undefined
+        ? {}
+        : {
+            "content-range": `bytes ${contentRange.start}-${contentRange.end}/${contentRange.total}`,
+          }),
     },
   });
+}
+
+async function parseDownloadRequest(
+  request: Request,
+): Promise<{ readonly delivery?: DownloadDelivery }> {
+  requireJsonContentType(request);
+  if (request.body === null) {
+    return {};
+  }
+  const value = await readJson(request);
+  if (
+    !isObject(value) ||
+    Object.keys(value).length !== 1 ||
+    (value.delivery !== "attachment" && value.delivery !== "inline")
+  ) {
+    throw new FilepackError("INVALID_REQUEST");
+  }
+  return { delivery: value.delivery };
+}
+
+function parseRange(value: string | null): DownloadRange | undefined {
+  if (value === null) {
+    return undefined;
+  }
+  const match = /^bytes=(\d*)-(\d*)$/u.exec(value);
+  if (match === null || (match[1] === "" && match[2] === "")) {
+    throw new FilepackError("RANGE_NOT_SATISFIABLE");
+  }
+  const startText = match[1] ?? "";
+  const endText = match[2] ?? "";
+  if (startText === "") {
+    const length = parseRangeInteger(endText);
+    if (length === 0) {
+      throw new FilepackError("RANGE_NOT_SATISFIABLE");
+    }
+    return { kind: "suffix", length };
+  }
+  const start = parseRangeInteger(startText);
+  const end = endText === "" ? undefined : parseRangeInteger(endText);
+  if (end !== undefined && end < start) {
+    throw new FilepackError("RANGE_NOT_SATISFIABLE");
+  }
+  return { kind: "from", start, end };
+}
+
+function parseRangeInteger(value: string): number {
+  const parsed = Number(value);
+  if (!/^[0-9]+$/u.test(value) || !Number.isSafeInteger(parsed)) {
+    throw new FilepackError("RANGE_NOT_SATISFIABLE");
+  }
+  return parsed;
 }
 
 function safeDownloadContentType(contentType: string | null): string {

@@ -35,21 +35,21 @@ lifetime.
 
 Paths below are relative to Filepack's handler base path.
 
-| Operation        | Method and path                                     | Authority         | Input                            | Result                       |
-| ---------------- | --------------------------------------------------- | ----------------- | -------------------------------- | ---------------------------- |
-| Create plans     | `POST /uploads`                                     | host auth         | `{ route, routeInput?, files }`  | `201 { plans }`              |
-| Get upload state | `GET /uploads/:attemptId`                           | host auth         | none                             | `200` safe upload status     |
-| Prepare parts    | `POST /uploads/:attemptId/parts/prepare`            | host auth         | `{ partNumbers }`                | `200 { targets }`            |
-| Record parts     | `POST /uploads/:attemptId/parts/record`             | host auth         | `{ parts }`                      | `200` safe upload status     |
-| Transfer bytes   | `PUT /uploads/:attemptId/content`                   | capability header | exact content type and byte body | `204`                        |
-| Transfer part    | `PUT /uploads/:attemptId/parts/:partNumber/content` | capability header | exact content type and byte body | `204`, `ETag` header         |
-| Complete         | `POST /uploads/:attemptId/complete`                 | host auth         | no operation input               | `200 { file }`               |
-| Abort            | `POST /uploads/:attemptId/abort`                    | host auth         | no operation input               | `200 { status: "aborted" }`  |
-| List files       | `GET /files?cursor&limit`                           | host auth         | strict optional query            | `200 { files, nextCursor? }` |
-| Get file         | `GET /files/:fileId`                                | host auth         | none                             | `200 { file }`               |
-| Prepare download | `POST /files/:fileId/download`                      | host auth         | no operation input               | `200 { url, expiresAt }`     |
-| Delete file      | `DELETE /files/:fileId`                             | host auth         | none                             | `200 { status: "deleted" }`  |
-| Download bytes   | `GET /downloads/v1.:capability`                     | URL capability    | none                             | attachment byte stream       |
+| Operation        | Method and path                                     | Authority         | Input                              | Result                       |
+| ---------------- | --------------------------------------------------- | ----------------- | ---------------------------------- | ---------------------------- | ---------------------------------- |
+| Create plans     | `POST /uploads`                                     | host auth         | `{ route, routeInput?, files }`    | `201 { plans }`              |
+| Get upload state | `GET /uploads/:attemptId`                           | host auth         | none                               | `200` safe upload status     |
+| Prepare parts    | `POST /uploads/:attemptId/parts/prepare`            | host auth         | `{ partNumbers }`                  | `200 { targets }`            |
+| Record parts     | `POST /uploads/:attemptId/parts/record`             | host auth         | `{ parts }`                        | `200` safe upload status     |
+| Transfer bytes   | `PUT /uploads/:attemptId/content`                   | capability header | exact content type and byte body   | `204`                        |
+| Transfer part    | `PUT /uploads/:attemptId/parts/:partNumber/content` | capability header | exact content type and byte body   | `204`, `ETag` header         |
+| Complete         | `POST /uploads/:attemptId/complete`                 | host auth         | no operation input                 | `200 { file }`               |
+| Abort            | `POST /uploads/:attemptId/abort`                    | host auth         | no operation input                 | `200 { status: "aborted" }`  |
+| List files       | `GET /files?cursor&limit`                           | host auth         | strict optional query              | `200 { files, nextCursor? }` |
+| Get file         | `GET /files/:fileId`                                | host auth         | none                               | `200 { file }`               |
+| Prepare download | `POST /files/:fileId/download`                      | host auth         | optional `{ delivery: "attachment" | "inline" }`                  | `200 { url, expiresAt, delivery }` |
+| Delete file      | `DELETE /files/:fileId`                             | host auth         | none                               | `200 { status: "deleted" }`  |
+| Download bytes   | `GET /downloads/v1.:capability`                     | URL capability    | optional single `Range: bytes=...` | private byte stream          |
 
 All paths are relative to the normalized handler base path. Matching is exact.
 A recognized path with the wrong method returns `405` and `Allow`. Other paths
@@ -60,8 +60,14 @@ decoded as strict UTF-8 while streaming and is limited to 2 MiB. Unknown
 top-level fields are invalid. List queries reject unknown or duplicate fields.
 Malformed and empty cursors are invalid requests. Part batches contain 1 to 16
 unique, valid parts. Receipt ETags are bounded printable provider values.
-Complete, abort, and prepare download accept no operation body; any non-null
-body is invalid. All JSON responses use `Cache-Control: no-store`.
+Complete and abort accept no operation body. Prepare download accepts no body
+or one strict JSON field, `delivery`. All JSON responses use
+`Cache-Control: no-store`.
+
+Attachment is default. Inline is limited to the configured safe media MIME
+allowlist. Handler range responses use `206`, `Content-Range`, and
+`Accept-Ranges: bytes`; malformed or unsatisfiable ranges return `416` with
+`RANGE_NOT_SATISFIABLE`.
 
 Handler errors use this safe envelope:
 

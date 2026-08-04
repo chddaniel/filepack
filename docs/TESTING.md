@@ -31,7 +31,8 @@ Every critical invariant needs fresh evidence:
   file/part concurrency, task-global part limits, prompt control cancellation,
   same-origin base-path validation, partial failure, and reload recovery.
 - S3-compatible integration: real endpoint/service, signed PUT, create-only
-  condition, CORS assumptions, verification, and attachment downloads.
+  condition, CORS assumptions, verification, attachment downloads, and signed
+  inline disposition.
 - Type tests: route-name/input inference and no runtime server import in browser client.
 - Strict route-type tests: route-specific authorization input remains narrow
   while `typeof routes` satisfies `FilepackRouter` without callback bivariance.
@@ -74,7 +75,7 @@ write races through independent connections.
 
 M4 runs real `Request` and `Response` tests for strict routing, auth count,
 safe serialization, streamed JSON limits, local capability transfer, base-path
-isolation, retry semantics, and download headers. A package integration test
+isolation, retry semantics, inline media headers, and byte ranges. A package integration test
 uses concrete local storage and memory record adapters for upload,
 verification, download, and deletion.
 

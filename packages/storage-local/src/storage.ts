@@ -15,6 +15,8 @@ import { isAbsolute, join } from "node:path";
 import {
   FilepackError,
   type DownloadBody,
+  type DownloadRange,
+  type DownloadDelivery,
   type IsoTimestamp,
   type MultipartObjectStorage,
   type MultipartPartInput,
@@ -62,7 +64,7 @@ import {
 } from "./object-files.js";
 import {
   parseExpiry,
-  validateAttachmentDisposition,
+  validateDownloadDisposition,
   validateMultipartPartInput,
   validateObjectInput,
   validateObjectKey,
@@ -84,6 +86,7 @@ interface UploadCapability {
 
 interface DownloadCapability {
   readonly objectKey: ObjectKey;
+  readonly delivery: DownloadDelivery;
   readonly expiresAt: number;
 }
 
@@ -218,10 +221,11 @@ class LocalStorage implements ObjectStorage {
   async prepareDownload(input: {
     readonly objectKey: ObjectKey;
     readonly contentDisposition: string;
+    readonly delivery?: DownloadDelivery;
     readonly expiresAt: IsoTimestamp;
   }): Promise<PreparedDownload> {
     validateObjectKey(input.objectKey);
-    validateAttachmentDisposition(input.contentDisposition);
+    validateDownloadDisposition(input.contentDisposition);
     const expiresAt = parseExpiry(input.expiresAt);
     await this.getDirectory();
     this.pruneExpiredCapabilities();
@@ -232,13 +236,20 @@ class LocalStorage implements ObjectStorage {
     );
     this.downloads.set(capability, {
       objectKey: input.objectKey,
+      delivery: input.delivery ?? "attachment",
       expiresAt,
     });
-    return { kind: "handler", capability, expiresAt: input.expiresAt };
+    return {
+      kind: "handler",
+      capability,
+      delivery: input.delivery ?? "attachment",
+      expiresAt: input.expiresAt,
+    };
   }
 
   async openDownload(input: {
     readonly capability: string;
+    readonly range?: DownloadRange;
   }): Promise<DownloadBody | null> {
     this.pruneExpiredCapabilities();
     const prepared = this.downloads.get(input.capability);
@@ -249,14 +260,23 @@ class LocalStorage implements ObjectStorage {
     if (opened === null) {
       return null;
     }
+    let selected: SelectedRange;
+    try {
+      selected = selectRange(opened.header.size, input.range);
+    } catch (cause) {
+      await closeQuietly(opened.handle);
+      throw cause;
+    }
     return {
       body: fileBodyStream(
         opened.handle,
-        opened.bodyOffset,
-        opened.header.size,
+        opened.bodyOffset + selected.start,
+        selected.size,
       ),
-      size: opened.header.size,
+      size: selected.size,
       contentType: opened.header.contentType,
+      delivery: prepared.delivery,
+      contentRange: selected.contentRange,
     };
   }
 
@@ -679,6 +699,51 @@ class LocalStorage implements ObjectStorage {
       }
     }
   }
+}
+
+interface SelectedRange {
+  readonly start: number;
+  readonly size: number;
+  readonly contentRange?: {
+    readonly start: number;
+    readonly end: number;
+    readonly total: number;
+  };
+}
+
+function selectRange(
+  total: number,
+  range: DownloadRange | undefined,
+): SelectedRange {
+  if (range === undefined) {
+    return { start: 0, size: total };
+  }
+  if (total === 0) {
+    throw new FilepackError("RANGE_NOT_SATISFIABLE");
+  }
+  let start: number;
+  let end: number;
+  if (range.kind === "suffix") {
+    if (!Number.isSafeInteger(range.length) || range.length <= 0) {
+      throw new FilepackError("RANGE_NOT_SATISFIABLE");
+    }
+    start = Math.max(total - range.length, 0);
+    end = total - 1;
+  } else {
+    if (!Number.isSafeInteger(range.start) || range.start >= total) {
+      throw new FilepackError("RANGE_NOT_SATISFIABLE");
+    }
+    start = range.start;
+    end = Math.min(range.end ?? total - 1, total - 1);
+    if (end < start) {
+      throw new FilepackError("RANGE_NOT_SATISFIABLE");
+    }
+  }
+  return {
+    start,
+    size: end - start + 1,
+    contentRange: { start, end, total },
+  };
 }
 
 /**

@@ -105,6 +105,23 @@ describe("S3 signing and errors", () => {
     }
   });
 
+  it("encodes inline delivery into the signed download URL", async () => {
+    const storage = s3Adapter({ client, bucket: BUCKET });
+    const target = await storage.prepareDownload({
+      objectKey: "objects/inline-download",
+      contentDisposition: 'inline; filename="clip.mp4"',
+      delivery: "inline",
+      expiresAt: futureExpiry(),
+    });
+    expect(target.kind).toBe("direct");
+    expect(target.delivery).toBe("inline");
+    if (target.kind === "direct") {
+      expect(
+        new URL(target.url).searchParams.get("response-content-disposition"),
+      ).toBe('inline; filename="clip.mp4"');
+    }
+  });
+
   it("distinguishes an absent object from a temporary storage failure", async () => {
     const storage = s3Adapter({ client, bucket: BUCKET });
     await expect(
@@ -479,6 +496,7 @@ async function executeDownload(input: DirectDownloadTransferInput) {
     body: response.body,
     size,
     contentType: response.headers.get("content-type"),
+    delivery: input.target.delivery,
   };
 }
 

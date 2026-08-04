@@ -278,16 +278,30 @@ export interface InspectedObject {
   readonly contentType: string | null;
 }
 
+export type DownloadDelivery = "attachment" | "inline";
+
+export type DownloadRange =
+  | { readonly kind: "from"; readonly start: number; readonly end?: number }
+  | { readonly kind: "suffix"; readonly length: number };
+
+export interface DownloadContentRange {
+  readonly start: number;
+  readonly end: number;
+  readonly total: number;
+}
+
 export type PreparedDownload =
   | {
       readonly kind: "direct";
       readonly url: string;
       readonly method: "GET";
+      readonly delivery: DownloadDelivery;
       readonly expiresAt: IsoTimestamp;
     }
   | {
       readonly kind: "handler";
       readonly capability: string;
+      readonly delivery: DownloadDelivery;
       readonly expiresAt: IsoTimestamp;
     };
 
@@ -295,6 +309,8 @@ export interface DownloadBody {
   readonly body: ReadableStream<Uint8Array>;
   readonly size: number;
   readonly contentType: string | null;
+  readonly delivery: DownloadDelivery;
+  readonly contentRange?: DownloadContentRange;
 }
 
 export type PreparedMultipartPart =
@@ -334,11 +350,13 @@ export interface ObjectStorage {
   prepareDownload(input: {
     readonly objectKey: ObjectKey;
     readonly contentDisposition: string;
+    readonly delivery?: DownloadDelivery;
     readonly expiresAt: IsoTimestamp;
   }): Promise<PreparedDownload>;
 
   openDownload(input: {
     readonly capability: string;
+    readonly range?: DownloadRange;
   }): Promise<DownloadBody | null>;
 
   sealObject(input: { readonly objectKey: ObjectKey }): Promise<void>;
@@ -679,6 +697,7 @@ export interface FilepackConfig<TRouter extends FilepackRouter> {
   readonly basePath?: string;
   readonly uploadTargetTtlSeconds?: number;
   readonly downloadTargetTtlSeconds?: number;
+  readonly inlineContentTypes?: readonly string[];
   readonly cleanupSettlementSeconds?: number;
   readonly multipart?: false | MultipartOptions;
 }
@@ -803,9 +822,11 @@ export interface FilepackApi<TRouter extends FilepackRouter> {
   prepareFileDownload(input: {
     readonly actor: FilepackActor;
     readonly fileId: FileId;
+    readonly delivery?: DownloadDelivery;
   }): Promise<{
     readonly url: string;
     readonly expiresAt: IsoTimestamp;
+    readonly delivery: DownloadDelivery;
   }>;
 
   deleteFile(input: {

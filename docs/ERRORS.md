@@ -36,6 +36,7 @@ export type FilepackErrorCode =
   | "OBJECT_NOT_READY"
   | "OBJECT_MISMATCH"
   | "DOWNLOAD_UNAVAILABLE"
+  | "RANGE_NOT_SATISFIABLE"
   | "CLEANUP_LEASE_LOST"
   | "STORAGE_UNAVAILABLE"
   | "RECORD_STORE_UNAVAILABLE"
@@ -80,6 +81,7 @@ provider behavior.
 | 403    | `FORBIDDEN`                                                                                |
 | 404    | HTTP route, upload route, file, attempt, or download unavailable                           |
 | 405    | `METHOD_NOT_ALLOWED`, with `Allow`                                                         |
+| 416    | `RANGE_NOT_SATISFIABLE`                                                                    |
 | 409    | terminal/conflicting attempt or part, object not ready, cleanup lease lost                 |
 | 410    | `UPLOAD_ATTEMPT_EXPIRED`                                                                   |
 | 413    | `FILE_TOO_LARGE`                                                                           |

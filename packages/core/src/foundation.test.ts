@@ -406,12 +406,18 @@ describe("handler target projection", () => {
     });
     expect(
       serializeDownloadTarget(
-        { kind: "handler", capability: "download / one", expiresAt },
+        {
+          kind: "handler",
+          capability: "download / one",
+          delivery: "attachment",
+          expiresAt,
+        },
         basePath,
       ),
     ).toEqual({
       url: "/filepack/downloads/v1.download%20%2F%20one",
       expiresAt,
+      delivery: "attachment",
     });
   });
 
@@ -423,11 +429,16 @@ describe("handler target projection", () => {
           kind: "direct",
           url: "https://storage.test/file",
           method: "GET",
+          delivery: "attachment",
           expiresAt,
         },
         "/ignored",
       ),
-    ).toEqual({ url: "https://storage.test/file", expiresAt });
+    ).toEqual({
+      url: "https://storage.test/file",
+      expiresAt,
+      delivery: "attachment",
+    });
     expect(createAttachmentDisposition('résumé "final".pdf')).toBe(
       "attachment; filename=\"download\"; filename*=UTF-8''%72%C3%A9%73%75%6D%C3%A9%20%22%66%69%6E%61%6C%22%2E%70%64%66",
     );
