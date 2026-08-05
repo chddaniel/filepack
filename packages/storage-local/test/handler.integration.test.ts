@@ -21,6 +21,48 @@ afterEach(async () => {
 });
 
 describe("local and memory handler integration", () => {
+  it("persists and downloads a zero-byte upload when the bridge drops its body", async () => {
+    const { handler } = createIntegration();
+    const plan = await createUploadPlan(handler, 0);
+
+    const uploaded = await handler.PUT(
+      new Request(new URL(plan.target.url, "https://app.test"), {
+        method: "PUT",
+        headers: { ...plan.target.headers, "content-type": "application/pdf" },
+      }),
+    );
+    expect(uploaded.status).toBe(204);
+    expect(
+      (await readdir(directory)).some((entry) => entry.endsWith(".fpl")),
+    ).toBe(true);
+
+    const completed = await handler.POST(
+      jsonRequest(`/api/filepack/uploads/${plan.attemptId}/complete`),
+    );
+    const completionBody = await completed.json();
+    const completionRetry = await handler.POST(
+      jsonRequest(`/api/filepack/uploads/${plan.attemptId}/complete`),
+    );
+    expect(completed.status).toBe(200);
+    expect(completionBody.file).toMatchObject({
+      id: plan.fileId,
+      contentType: "application/pdf",
+      size: 0,
+    });
+    expect(await completionRetry.json()).toEqual(completionBody);
+
+    const prepared = await handler.POST(
+      jsonRequest(`/api/filepack/files/${plan.fileId}/download`),
+    );
+    const target = (await prepared.json()) as { readonly url: string };
+    const downloaded = await handler.GET(
+      new Request(new URL(target.url, "https://app.test")),
+    );
+    expect(downloaded.status).toBe(200);
+    expect(downloaded.headers.get("content-length")).toBe("0");
+    expect(new Uint8Array(await downloaded.arrayBuffer())).toHaveLength(0);
+  });
+
   it("uploads, verifies, downloads, and deletes through real Web requests", async () => {
     const api = createFilepack({
       records: memoryAdapter(),
@@ -251,11 +293,12 @@ interface IntegrationPlan {
 
 async function createUploadPlan(
   handler: ReturnType<typeof createIntegration>["handler"],
+  size = 3,
 ): Promise<IntegrationPlan> {
   const response = await handler.POST(
     jsonRequest("/api/filepack/uploads", {
       route: "documents",
-      files: [{ name: "race.pdf", type: "application/pdf", size: 3 }],
+      files: [{ name: "race.pdf", type: "application/pdf", size }],
     }),
   );
   const body = (await response.json()) as {

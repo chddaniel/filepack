@@ -349,12 +349,13 @@ async function putUploadContent(
   }
   const capability = request.headers.get(UPLOAD_CAPABILITY_HEADER);
   const contentType = request.headers.get("content-type");
+  const body = request.body;
   if (
     capability === null ||
     capability.length === 0 ||
     contentType === null ||
     contentType !== attempt.expectedContentType ||
-    request.body === null
+    (body === null && attempt.expectedSize !== 0)
   ) {
     throw new FilepackError("INVALID_REQUEST");
   }
@@ -362,12 +363,20 @@ async function putUploadContent(
     await storage.writeObject({
       capability,
       contentType: attempt.expectedContentType,
-      body: request.body,
+      body: body ?? emptyReadableStream(),
     });
   } catch (cause) {
     throw asStorageError(cause);
   }
   return new Response(null, { status: 204 });
+}
+
+function emptyReadableStream(): ReadableStream<Uint8Array> {
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.close();
+    },
+  });
 }
 
 async function putUploadPartContent(

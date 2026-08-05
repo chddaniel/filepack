@@ -56,6 +56,7 @@ async function json(response: Response): Promise<Record<string, unknown>> {
 
 async function createPlan(
   handler: ReturnType<typeof setup>["handler"],
+  size = 3,
 ): Promise<{
   readonly fileId: string;
   readonly attemptId: string;
@@ -67,7 +68,7 @@ async function createPlan(
   const response = await handler.POST(
     jsonRequest("/api/filepack/uploads", "POST", {
       route: "documents",
-      files: [{ name: "report.pdf", type: "application/pdf", size: 3 }],
+      files: [{ name: "report.pdf", type: "application/pdf", size }],
     }),
   );
   expect(response.status).toBe(201);
@@ -802,5 +803,155 @@ describe("Filepack Web handler", () => {
     expect(noCapability.status).toBe(400);
     expect(wrongType.status).toBe(400);
     expect(noBody.status).toBe(400);
+    expect((await json(noBody)).error).toMatchObject({
+      code: "INVALID_REQUEST",
+    });
+  });
+
+  it("accepts zero-byte PUTs when a bridge drops the body and preserves retries", async () => {
+    const fixture = setup();
+    const plan = await createPlan(fixture.handler, 0);
+
+    const missingCapability = await fixture.handler.PUT(
+      request(plan.target.url, {
+        method: "PUT",
+        headers: { "content-type": "application/pdf" },
+      }),
+    );
+    const wrongMime = await fixture.handler.PUT(
+      request(plan.target.url, {
+        method: "PUT",
+        headers: {
+          ...plan.target.headers,
+          "content-type": "text/plain",
+        },
+      }),
+    );
+    const uploaded = await fixture.handler.PUT(
+      request(plan.target.url, {
+        method: "PUT",
+        headers: { ...plan.target.headers, "content-type": "application/pdf" },
+      }),
+    );
+
+    expect(missingCapability.status).toBe(400);
+    expect((await json(missingCapability)).error).toMatchObject({
+      code: "INVALID_REQUEST",
+    });
+    expect(wrongMime.status).toBe(400);
+    expect((await json(wrongMime)).error).toMatchObject({
+      code: "INVALID_REQUEST",
+    });
+    expect(uploaded.status).toBe(204);
+
+    const completed = await fixture.handler.POST(
+      jsonRequest(`/api/filepack/uploads/${plan.attemptId}/complete`, "POST"),
+    );
+    const completionBody = await json(completed);
+    const completionRetry = await fixture.handler.POST(
+      jsonRequest(`/api/filepack/uploads/${plan.attemptId}/complete`, "POST"),
+    );
+    const repeatedTransfer = await fixture.handler.PUT(
+      request(plan.target.url, {
+        method: "PUT",
+        headers: { ...plan.target.headers, "content-type": "application/pdf" },
+      }),
+    );
+
+    expect(completed.status).toBe(200);
+    expect(completionBody.file).toMatchObject({
+      id: plan.fileId,
+      contentType: "application/pdf",
+      size: 0,
+    });
+    expect(completionRetry.status).toBe(200);
+    expect(await json(completionRetry)).toEqual(completionBody);
+    expect(repeatedTransfer.status).toBe(404);
+  });
+
+  it("accepts a direct Web Request with an empty Blob for a zero-byte upload", async () => {
+    const fixture = setup();
+    const plan = await createPlan(fixture.handler, 0);
+    const uploaded = await fixture.handler.PUT(
+      request(plan.target.url, {
+        method: "PUT",
+        headers: { ...plan.target.headers, "content-type": "application/pdf" },
+        body: new Blob([], { type: "application/pdf" }),
+      }),
+    );
+
+    expect(uploaded.status).toBe(204);
+    const completed = await fixture.handler.POST(
+      jsonRequest(`/api/filepack/uploads/${plan.attemptId}/complete`, "POST"),
+    );
+    expect(completed.status).toBe(200);
+    expect((await json(completed)).file).toMatchObject({ size: 0 });
+  });
+
+  it("keeps null multipart part bodies invalid", async () => {
+    const records = new FakeFileRecordStore();
+    const storage = new FakeObjectStorage();
+    const api = createFilepack({
+      records,
+      storage,
+      multipart: { thresholdBytes: 1 },
+      routes: {
+        large: route({
+          accepts: ["application/octet-stream"],
+          maxFileSize: 10,
+          maxFileCount: 1,
+        }),
+      },
+    });
+    const handler = api.handler({ auth: () => actor });
+    const created = await handler.POST(
+      jsonRequest("/api/filepack/uploads", "POST", {
+        route: "large",
+        files: [
+          { name: "empty-part.bin", type: "application/octet-stream", size: 2 },
+        ],
+      }),
+    );
+    const createdBody = (await json(created)) as {
+      readonly plans: readonly {
+        readonly attemptId: string;
+        readonly target: { readonly partCount: number };
+      }[];
+    };
+    const plan = createdBody.plans[0];
+    if (plan === undefined || plan.target.partCount !== 1) {
+      throw new Error("expected one-part multipart plan");
+    }
+    const prepared = await handler.POST(
+      jsonRequest(
+        `/api/filepack/uploads/${plan.attemptId}/parts/prepare`,
+        "POST",
+        { partNumbers: [1] },
+      ),
+    );
+    const preparedBody = (await json(prepared)) as {
+      readonly targets: readonly {
+        readonly url: string;
+        readonly headers: Readonly<Record<string, string>>;
+      }[];
+    };
+    const target = preparedBody.targets[0];
+    if (target === undefined) {
+      throw new Error("expected multipart target");
+    }
+    const uploaded = await handler.PUT(
+      request(target.url, {
+        method: "PUT",
+        headers: {
+          ...target.headers,
+          "content-type": "application/octet-stream",
+        },
+      }),
+    );
+
+    expect(uploaded.status).toBe(400);
+    expect((await json(uploaded)).error).toMatchObject({
+      code: "INVALID_REQUEST",
+    });
   });
 });
