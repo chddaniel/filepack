@@ -35,21 +35,21 @@ lifetime.
 
 Paths below are relative to Filepack's handler base path.
 
-| Operation        | Method and path                                     | Authority         | Input                              | Result                       |
-| ---------------- | --------------------------------------------------- | ----------------- | ---------------------------------- | ---------------------------- | ---------------------------------- |
-| Create plans     | `POST /uploads`                                     | host auth         | `{ route, routeInput?, files }`    | `201 { plans }`              |
-| Get upload state | `GET /uploads/:attemptId`                           | host auth         | none                               | `200` safe upload status     |
-| Prepare parts    | `POST /uploads/:attemptId/parts/prepare`            | host auth         | `{ partNumbers }`                  | `200 { targets }`            |
-| Record parts     | `POST /uploads/:attemptId/parts/record`             | host auth         | `{ parts }`                        | `200` safe upload status     |
-| Transfer bytes   | `PUT /uploads/:attemptId/content`                   | capability header | exact content type and byte body   | `204`                        |
-| Transfer part    | `PUT /uploads/:attemptId/parts/:partNumber/content` | capability header | exact content type and byte body   | `204`, `ETag` header         |
-| Complete         | `POST /uploads/:attemptId/complete`                 | host auth         | no operation input                 | `200 { file }`               |
-| Abort            | `POST /uploads/:attemptId/abort`                    | host auth         | no operation input                 | `200 { status: "aborted" }`  |
-| List files       | `GET /files?cursor&limit`                           | host auth         | strict optional query              | `200 { files, nextCursor? }` |
-| Get file         | `GET /files/:fileId`                                | host auth         | none                               | `200 { file }`               |
-| Prepare download | `POST /files/:fileId/download`                      | host auth         | optional `{ delivery: "attachment" | "inline" }`                  | `200 { url, expiresAt, delivery }` |
-| Delete file      | `DELETE /files/:fileId`                             | host auth         | none                               | `200 { status: "deleted" }`  |
-| Download bytes   | `GET /downloads/v1.:capability`                     | URL capability    | optional single `Range: bytes=...` | private byte stream          |
+| Operation        | Method and path                                     | Authority         | Input                                                                             | Result                             |
+| ---------------- | --------------------------------------------------- | ----------------- | --------------------------------------------------------------------------------- | ---------------------------------- |
+| Create plans     | `POST /uploads`                                     | host auth         | `{ route, routeInput?, files }`                                                   | `201 { plans }`                    |
+| Get upload state | `GET /uploads/:attemptId`                           | host auth         | none                                                                              | `200` safe upload status           |
+| Prepare parts    | `POST /uploads/:attemptId/parts/prepare`            | host auth         | `{ partNumbers }`                                                                 | `200 { targets }`                  |
+| Record parts     | `POST /uploads/:attemptId/parts/record`             | host auth         | `{ parts }`                                                                       | `200` safe upload status           |
+| Transfer bytes   | `PUT /uploads/:attemptId/content`                   | capability header | exact content type and byte body; a null body is valid only for expected size `0` | `204`                              |
+| Transfer part    | `PUT /uploads/:attemptId/parts/:partNumber/content` | capability header | exact content type and byte body                                                  | `204`, `ETag` header               |
+| Complete         | `POST /uploads/:attemptId/complete`                 | host auth         | no operation input                                                                | `200 { file }`                     |
+| Abort            | `POST /uploads/:attemptId/abort`                    | host auth         | no operation input                                                                | `200 { status: "aborted" }`        |
+| List files       | `GET /files?cursor&limit`                           | host auth         | strict optional query                                                             | `200 { files, nextCursor? }`       |
+| Get file         | `GET /files/:fileId`                                | host auth         | none                                                                              | `200 { file }`                     |
+| Prepare download | `POST /files/:fileId/download`                      | host auth         | optional `{ delivery: "attachment" or "inline" }`                                 | `200 { url, expiresAt, delivery }` |
+| Delete file      | `DELETE /files/:fileId`                             | host auth         | none                                                                              | `200 { status: "deleted" }`        |
+| Download bytes   | `GET /downloads/v1.:capability`                     | URL capability    | optional single `Range: bytes=...`                                                | private byte stream                |
 
 All paths are relative to the normalized handler base path. Matching is exact.
 A recognized path with the wrong method returns `405` and `Allow`. Other paths
@@ -117,11 +117,15 @@ x-filepack-upload-capability: <opaque capability>
 
 The handler retrieves only an active attempt, rejects an absent, expired, or
 terminal attempt identically, checks the request content type, then streams the
-bytes to local development storage. Storage validates capability binding and
-expiry. A race with abort or expiry may write bytes first, but trusted marker
-replacement settles the exact key and prevents readiness. Durable cleanup
-retries sealing, retains the marker through settlement, then deletes it. This
-is development-only; Filepack does not claim local disk follows the production
+bytes to local development storage. A Web `Request` with no body is accepted
+for an active attempt whose expected size is exactly `0`; the handler converts
+it to an empty `ReadableStream`. A null body remains invalid for every
+non-zero single upload and for every multipart part. An empty `Blob` body uses
+the normal stream path. Storage validates capability binding and expiry. A
+race with abort or expiry may write bytes first, but trusted marker replacement
+settles the exact key and prevents readiness. Durable cleanup retries sealing,
+retains the marker through settlement, then deletes it. This is
+development-only; Filepack does not claim local disk follows the production
 direct-upload topology.
 
 ## Multipart resume
