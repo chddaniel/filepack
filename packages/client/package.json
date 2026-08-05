@@ -1,6 +1,6 @@
 {
   "name": "@filepack/client",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Headless browser upload client for Filepack",
   "license": "MIT",
   "repository": {

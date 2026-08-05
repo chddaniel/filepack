@@ -1,6 +1,6 @@
 {
   "name": "@filepack/adapter-memory",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "In-memory Filepack adapter for development and tests",
   "license": "MIT",
   "repository": {

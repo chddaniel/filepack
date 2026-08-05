@@ -1,6 +1,6 @@
 {
   "name": "@filepack/core",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Framework-neutral Filepack lifecycle and adapter contracts",
   "license": "MIT",
   "repository": {
