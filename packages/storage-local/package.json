@@ -1,6 +1,6 @@
 {
   "name": "@filepack/storage-local",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Local disk ObjectStorage adapter for Filepack development",
   "license": "MIT",
   "repository": {

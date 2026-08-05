@@ -1,5 +1,12 @@
 # @filepack/storage-s3
 
+## 0.1.1
+
+### Patch Changes
+
+- Updated dependencies [511df61]
+  - @filepack/core@0.1.1
+
 ## 0.1.0
 
 ### Minor Changes
